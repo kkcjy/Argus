@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Argus · ESP32-C6 ｜在 firmware/ 目录执行。默认编译并烧录，模式默认 debug。
+#
+# 用法（i-j 仅为总线号示例）：
+#   ./FLASH-C6.sh --help
+#   ./FLASH-C6.sh [--mode debug|gateway|relay|camera] [--busid i-j]
+#
+# 模式：
+#   debug    等待 USB 发送 BOOT 0 后直接输出视频（默认，不组网）
+#   gateway  和主机直连的地面网关，不带摄像头（Mesh 根节点）
+#   relay    带摄像头并中继下游节点，可多层
+#   camera   只带摄像头的飞行节点（Mesh 叶子，不接收下游）
+#
+# 参数：
+#   --mode <模式>   节点角色，默认 debug
+#   --busid i-j     Windows usbipd 的总线号，i-j 仅为示例；省略时使用唯一的 C6 设备
+#   --help, -h      打印本说明
+#
+# 烧录会自动编译。当前没有指定 Mesh 层级的参数：gateway 固定为 Level 1，
+# relay 和 camera 由 Mesh-Lite 自动选择父节点和层级。
+# 烧录前关闭预览、直连采集和串口监视器，避免其他进程读走烧录响应。
+# 设备在 WSL 挂载期间由 Linux 使用；烧录完成后可在 PowerShell 执行 usbipd detach。
+set -eo pipefail
+root=$(cd "$(dirname "$0")" && pwd)
+cd "$root/ESR32-C6"
+USB_IDS='^303a:1001$'
+source "$root/USB-WSL.sh"
+usage() {
+    awk 'NR==1{next} /^set -eo pipefail/{exit} {print}' "$root/FLASH-C6.sh"
+}
+bus= mode=debug
+while (($#)); do
+    case "$1" in
+        --mode) mode=${2:?missing mode}; shift ;;
+        --busid) bus=${2:?missing BUSID}; shift ;;
+        --help|-h) usage; exit 0 ;;
+        *) usage; exit 2 ;;
+    esac
+    shift
+done
+ports() {
+    local dev path
+    for dev in /sys/class/tty/ttyACM*; do
+        [[ -e "$dev/device" ]] || continue
+        path=$(readlink -f "$dev/device")
+        while [[ $path == /sys/* && ! -f $path/idVendor ]]; do path=$(dirname "$path"); done
+        if [[ -f $path/idVendor && $(cat "$path/idVendor") == 303a && $(cat "$path/idProduct") == 1001 ]]; then
+            echo "/dev/$(basename "$dev")"
+        fi
+    done
+}
+if ! command -v idf.py >/dev/null; then
+    set +e
+    source "$HOME/.espressif/tools/activate_idf_v6.1.1.sh" >/dev/null 2>&1
+    set -e
+fi
+case "$mode" in
+    debug|gateway|relay|camera) ;;
+    *) usage; exit 2 ;;
+esac
+echo "C6 mode: $mode"
+usb_prepare "$bus" || exit 1
+for i in {1..50}; do [[ -n $(ports) ]] && break; sleep .2; done
+mapfile -t found < <(ports)
+[[ ${#found[@]} == 1 ]] || { echo 'Linux 中需要恰好一个已挂载的 C6 设备。' >&2; exit 1; }
+port=${found[0]}
+[[ -r $port && -w $port ]] || { echo "Unavailable Espressif port: $port" >&2; exit 1; }
+# 预览会自动重连，重新插拔 USB 不能保证串口已释放。
+if command -v fuser >/dev/null && holders=$(fuser "$port" 2>/dev/null); then
+    echo "$port 正被占用（PID:$holders）。请先关闭预览、采集或串口监视器，再重新烧录。" >&2
+    exit 1
+fi
+echo "Using $port"
+exec bash ./build.sh -DRM_MODE="$mode" -p "$port" flash

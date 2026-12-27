@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.22)
+set(IDF_TARGET esp32c6)
+set(ENV{IDF_COMPONENT_MANAGER} "0")
+get_filename_component(MESH_SYSTEM_ROOT "${CMAKE_CURRENT_LIST_DIR}" ABSOLUTE)
+set(EXTRA_COMPONENT_DIRS "${MESH_SYSTEM_ROOT}/third_party")
+set(COMPONENTS main)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+# Argus keeps the existing meshvision.bin name for flashing tools.
+project(meshvision)
+include(cmake/mesh_lite_idf61.cmake)

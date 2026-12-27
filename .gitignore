@@ -1,0 +1,39 @@
+# Local development
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.cache/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Local recordings and logs
+/host/data/
+/runs/
+/captures/
+*.log
+*.h264
+*.mp4
+*.rtp
+*.pcap
+*.pcapng
+
+# C6 generated files. Keep sdkconfig.defaults and vendored Mesh-Lite libraries.
+/firmware/ESR32-C6/build/
+/firmware/ESR32-C6/build-*/
+/firmware/ESR32-C6/managed_components/
+/firmware/ESR32-C6/sdkconfig
+/firmware/ESR32-C6/sdkconfig.old
+/firmware/ESR32-C6/main/lab_key.h
+/firmware/ESR32-C6/compile_commands.json
+
+# Apollo build outputs are covered by firmware/APOLLO/.gitignore
+/firmware/APOLLO/.verify.log
+/firmware/APOLLO/*.signed
