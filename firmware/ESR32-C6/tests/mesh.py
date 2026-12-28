@@ -11,7 +11,7 @@ import tty
 project = Path(__file__).resolve().parents[1]
 host = project.parents[1] / "host"
 sys.path.insert(0, str(host))
-from meshvision import envelope, receive
+from meshvision import envelope, receive, reported_path
 
 
 def packets(tmp):
@@ -72,9 +72,28 @@ def run(tmp):
     nodes = (dest / "nodes.csv").read_text()
     assert "001122334455" in nodes
     assert all(mode in nodes for mode in ("gateway", "relay", "camera"))
+    assert "unknown_parent" in (dest / "paths.csv").read_text()
     print(result)
 
 
+def topology():
+    """Check reported parent chains and a two-hop to direct transition without radios."""
+    nodes = {"g": (0, "gateway", 1, "0"), "r": (0, "relay", 2, "g"),
+             "c": (0, "relay", 3, "r")}
+    assert reported_path(nodes, "c", 0) == (["c", "r", "g"], "ok")
+    nodes["r"] = (1, "relay", 2, "c")
+    assert reported_path(nodes, "c", 1)[1] == "loop"
+    nodes["r"] = (2, "camera", 2, "g")
+    assert reported_path(nodes, "c", 2)[1] == "leaf_parent"
+    nodes["c"] = (3, "relay", 2, "g")
+    assert reported_path(nodes, "c", 3) == (["c", "g"], "ok")
+    nodes["c"] = (4_000_000_000, "relay", 2, "g")
+    assert reported_path(nodes, "c", 4_000_000_000)[1] == "stale_parent"
+    nodes["g"] = (4_000_000_000, "gateway", 2, "0")
+    assert reported_path(nodes, "c", 4_000_000_000)[1] == "level_mismatch"
+
+
 if __name__ == "__main__":
+    topology()
     with tempfile.TemporaryDirectory() as directory:
         run(Path(directory))

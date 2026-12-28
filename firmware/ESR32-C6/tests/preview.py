@@ -20,16 +20,26 @@ def run(tmp, keep):
     master, slave = os.openpty()
     tty.setraw(slave)
     data = list(packets(tmp))
-    wire = envelope(b"STAT 020304050607 camera 2 001122334455 -50 10 0")
+    wire = envelope(b"STAT 001122334455 gateway 1 000000000000 0 10 0")
+    wire += envelope(b"STAT 001122334466 relay 2 001122334455 -45 10 0")
+    wire += envelope(b"STAT 020304050607 relay 3 001122334466 -50 10 0")
+    wire += envelope(b"STAT 040304050607 camera 4 020304050607 -55 10 0")
+    wire += envelope(b"STAT 112233445566 relay 2 001122334455 -63 10 0")
+    switched = threading.Event()
     for p in data:
         wire += envelope(p) + envelope(p[:16] + b"\x04" + p[17:])
 
     def send():
         time.sleep(.15)
-        for _ in range(4):
-            os.write(master, wire)
+        for batch in range(2):
+            for _ in range(4):
+                os.write(master, wire)
+            if batch == 0:
+                switched.wait(2)
+            else:
+                time.sleep(.55)
         # A final frame inside the receiver's 500 ms reorder window.
-        time.sleep(.8)
+
         os.write(master, b"".join(envelope(p[:4] + b"\xff" * 4 + p[8:]) for p in data))
 
     shown = []
@@ -37,13 +47,60 @@ def run(tmp, keep):
 
     def show(window):
         original(window)
+        shown.append(window.routes.isHidden() or not window.routes.isVisible())
+        window.topology.click()
+
+        def switch():
+            if window.latest is None:
+                QTimer.singleShot(50, switch)
+                return
+            window.refresh_routes()
+            shown.append(window.routes.isVisible() and window.latest is not None and window.selector.count() == 2)
+            tree = window.routes
+            path = ["host", "001122334455", "001122334466", "020304050607", "040304050607"]
+            branch = tree.buttons["112233445566"]
+            nodes = [tree.buttons[key] for key in path]
+            shown.append(all(a.y() < b.y() for a, b in zip(nodes, nodes[1:]))
+                         and nodes[2].y() == branch.y()
+                         and not nodes[2].geometry().intersects(branch.geometry())
+                         and [node.text() for node in nodes] ==
+                         ["host", "gateway", "relay 03", "relay 01", "camera 02"]
+                         and branch.text() == "relay 04")
+            nodes[0].click()
+            shown.append(os.ttyname(slave) in window.node_info.text())
+            nodes[1].click()
+            shown.append("001122334455" in window.node_info.text()
+                         and "USB   host" in window.node_info.text())
+            branch.click()
+            shown.append("112233445566" in window.node_info.text()
+                         and window.selector.currentData() == path[-2])
+            window.findChild(QPushButton, "dismiss").click()
+            shown.append(window.details.isHidden())
+            tree.buttons[path[-1]].click()
+            shown.append("Parent   020304050607" in window.node_info.text()
+                         and "-55 dBm" in window.node_info.text())
+            switched.set()
+            shown.append(window.latest is None)
+        QTimer.singleShot(500, switch)
+
         def finish():
-            shown.append(window.latest is not None)
+            shown.append(window.latest is not None and window.selector.currentData() == "040304050607"
+                         and window.selector.currentText() == "机位 02"
+                         and sum(edge[-1] for edge in window.routes.edges) == 4)
+            arrow = window.topology
+            viewport = window.area.viewport()
+            shown.append(arrow.x() + arrow.width() == viewport.width()
+                         and arrow.y() == (viewport.height() - arrow.height()) // 2)
+            pix = window.image.pixmap()
+            shown.append(window.image.size() == viewport.size()
+                         and pix.width() >= viewport.width() and pix.height() >= viewport.height())
+            arrow.click()
+            shown.append(not window.routes.isVisible())
             if keep:
                 window.findChild(QPushButton, "save").click()
             else:
                 window.close()
-        QTimer.singleShot(1200, finish)
+        QTimer.singleShot(1850, finish)
 
     QMainWindow.show = show
     threading.Thread(target=send, daemon=True).start()
@@ -54,7 +111,7 @@ def run(tmp, keep):
         QMainWindow.show = original
         os.close(slave)
         os.close(master)
-    assert shown == [True]
+    assert shown == [True] * 13, shown
     assert not list(meshvision.DATA.glob(".preview-*"))
     if keep:
         dest, = meshvision.DATA.glob("*/preview")

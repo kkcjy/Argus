@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "video.c" REQUIRES esp_driver_usb_serial_jtag esp_driver_spi mesh_lite iot_bridge nvs_flash esp_wifi esp_event lwip esp_timer)
+idf_component_register(SRCS "main.c" "video.c" "uplink.c" REQUIRES esp_driver_usb_serial_jtag esp_driver_spi mesh_lite iot_bridge nvs_flash esp_wifi esp_event lwip esp_timer)
 
 if(NOT DEFINED RM_MODE)
     set(RM_MODE debug)

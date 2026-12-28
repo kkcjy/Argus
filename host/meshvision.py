@@ -10,6 +10,7 @@
     * 串口：自动找到网关；capture 会自动找非网关的串口。
       如果检测到多个串口分不清，再加 --port 手动指定。
     * 视频源：预览默认看第一个视频源；想换源时用 --mac 指定。
+    * 链路记录：nodes.csv 保存心跳，paths.csv 推断路径，summary.json 统计完整帧。
     * 保存路径：自动建到 host/data/年-月-日-时-分/，不用手动输入。
 
 预览快捷键：
@@ -560,6 +561,53 @@ def gateway(port, deadline, counts, stop=None):
             time.sleep(0.5)
 
 
+def reported_path(nodes, source, now):
+    """从源 AP MAC 逐级查找父节点，返回推断路径和状态。
+
+    now 与心跳时间均为主机单调时钟纳秒值。只有 ok 表示整条父链
+    在三秒窗口内自洽。换父期间的异步心跳可能导致短暂的不一致。
+    """
+    chain = [source]
+    expected = None
+    while True:
+        mac = chain[-1]
+        if mac not in nodes:
+            return chain, "unknown_parent"
+        seen, mode, level, parent = nodes[mac]
+        if now - seen > 3_000_000_000:
+            return chain, "stale_parent"
+        if parent in chain:
+            return chain, "loop"
+        if expected is not None and level != expected:
+            return chain, "level_mismatch"
+        if mode == "gateway":
+            return chain, "ok" if level == 1 else "level_mismatch"
+        if expected is not None and mode != "relay":
+            return chain, "leaf_parent"
+        if level < 2:
+            return chain, "level_mismatch"
+        chain.append(parent)
+        expected = level - 1
+
+
+def write_paths(dest):
+    """按接收顺序回放心跳，每个非网关样本写一行，路径不完整时跳数留空。"""
+    nodes = {}
+    with (dest / "nodes.csv").open(newline="") as log, (dest / "paths.csv").open("x") as out:
+        writer = csv.writer(out)
+        writer.writerow(["host_ns", "source", "hops", "status", "path"])
+        for row in csv.DictReader(log):
+            ns, source = int(row["host_ns"]), row["mac"]
+            nodes[source] = ns, row["mode"], int(row["level"]), row["parent"]
+            if row["mode"] != "gateway":
+                chain, status = reported_path(nodes, source, ns)
+                writer.writerow([ns, source, len(chain) - 1 if status == "ok" else "",
+                                 status, " -> ".join(chain)])
+
+
+STATUS = re.compile(rb"STAT [0-9a-f]{12} (gateway|relay|camera) [0-9]+ [0-9a-f]{12} -?[0-9]+ [0-9]+ [0-9]+")
+
+
 def receive(port, dest, seconds, *, stop=None, preview=None):
     """同一批网关数据用于全源存档和单路预览，停止后结算重排窗口中的帧。"""
     dest.mkdir(parents=True)
@@ -575,7 +623,7 @@ def receive(port, dest, seconds, *, stop=None, preview=None):
                 packets = list(packets)
             for p in packets:
                 if p.startswith(b"STAT "):
-                    if re.fullmatch(rb"STAT [0-9a-f]{12} (gateway|relay|camera) [0-9]+ [0-9a-f]{12} -?[0-9]+ [0-9]+ [0-9]+", p):
+                    if STATUS.fullmatch(p):
                         writer.writerow([ns, *p.decode().split()[1:]])
                         log.flush()
                         if preview is None:
@@ -604,6 +652,7 @@ def receive(port, dest, seconds, *, stop=None, preview=None):
                   streams={k: v.counts for k, v in streams.items()},
                   complete=sum(v.counts["complete"] for v in streams.values()))
     (dest / "summary.json").write_text(json.dumps(result, indent=2))
+    write_paths(dest)
     return result
 
 
@@ -672,37 +721,49 @@ def run_preview(argv):
 
     try:
         from PyQt5.QtCore import Qt, QRectF, QTimer
-        from PyQt5.QtGui import (QColor, QIcon, QImage, QKeySequence, QLinearGradient,
+        from PyQt5.QtGui import (QColor, QIcon, QImage, QKeySequence, QPainterPath,
                                  QPainter, QPen, QPixmap)
         from PyQt5.QtWidgets import (QApplication, QFrame, QMainWindow, QLabel, QWidget,
                                      QVBoxLayout, QHBoxLayout, QPushButton, QScrollArea,
-                                     QShortcut)
+                                     QShortcut, QComboBox)
     except ImportError as exc:
         raise SystemExit(f"实时预览需要 PyQt5：{exc}")
 
     frames = queue.Queue(maxsize=2)
-    status = {}
+    nodes = {}
+    telemetry = {}
+    sources = dict.fromkeys([mac] if mac else [])
     errors = []
 
     stop = threading.Event()
     pending = {}
-    source = mac
+    selection = (mac, 0)
+    generation = 0
 
     def preview(packets):
-        nonlocal source
+        nonlocal selection, generation, decoder
         for raw in packets:
             if raw.startswith(b"STAT "):
-                fields = raw.decode(errors="replace").split()
-                if len(fields) == 8 and fields[3].isdigit() and fields[2] in ("relay", "camera"):
-                    status[fields[1]] = (int(fields[3]), fields[5], fields[4])
+                if STATUS.fullmatch(raw):
+                    _, addr, mode, level, parent, rssi, passed, drops = raw.decode().split()
+                    telemetry[addr] = rssi, passed, drops
+                    nodes[addr] = time.monotonic_ns(), mode, int(level), parent
                 continue
             try:
                 key, ts, side, index, packet = mesh_packet(raw)
             except ValueError:
                 continue
-            source = source or key[:12]
+            sources.setdefault(key[:12])
+            if selection[0] is None:
+                selection = (key[:12], 0)
+            source, requested = selection
             if key[:12] != source:
                 continue
+            if requested != generation:
+                pending.clear()
+                close_decoder(decoder)
+                generation = requested
+                decoder = start_decoder(generation)
             pair = pending.setdefault((key, ts), ({}, {}))
             pair[side][index] = packet
             if len(pending) > 12:
@@ -721,7 +782,7 @@ def run_preview(argv):
                 decoder.stdin.flush()
             except BrokenPipeError:
                 return
-            status["source"] = source
+
 
     def record():
         try:
@@ -730,45 +791,74 @@ def run_preview(argv):
             errors.append(exc)
             print(f"预览采集中断：{exc}", file=sys.stderr)
 
-    def decode(pipe):
+    def decode(pipe, token):
         while True:
             data = pipe.read(804*704)
             if len(data) != 804*704:
-                errors.append(RuntimeError("decoder stopped"))
+                if not stop.is_set() and token == selection[1]:
+                    errors.append(RuntimeError("decoder stopped"))
                 return
             if frames.full():
                 try:
                     frames.get_nowait()
                 except queue.Empty:
                     pass
-            frames.put(QImage(data, 804, 704, 804, QImage.Format_Grayscale8).copy())
+            frames.put((token, QImage(data, 804, 704, 804, QImage.Format_Grayscale8).copy()))
 
     empty_state = (
         '<div align="center">'
-        '<p style="margin:0;font-size:16px;color:#d6dacc;">等待网关视频…</p>'
-        '<p style="margin:6px 0 0 0;font-size:12px;color:#7f8576;">正在连接网关串口</p>'
+        '<p style="margin:0;font-size:16px;color:#f7f3ff;">等待网关视频…</p>'
+        '<p style="margin:6px 0 0 0;font-size:12px;color:#ccc6e1;">正在连接网关串口</p>'
         '</div>'
     )
 
     def draw_mark(painter, rect):
         painter.setRenderHint(QPainter.Antialiasing)
-        radius = rect.width() * 0.3
-        gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        gradient.setColorAt(0, QColor("#7e8d64"))
-        gradient.setColorAt(1, QColor("#55613f"))
+        painter.translate(rect.center())
+        painter.scale(rect.width()/28, rect.height()/28)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(gradient)
-        painter.drawRoundedRect(rect, radius, radius)
-        cx = rect.left() + rect.width() * 0.34
-        cy = rect.top() + rect.height() * 0.66
-        dot = rect.width() * 0.07
-        painter.setBrush(QColor("#f5f7f0"))
-        painter.drawEllipse(QRectF(cx - dot, cy - dot, dot * 2, dot * 2))
-        painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#f5f7f0"), rect.width() * 0.085, Qt.SolidLine, Qt.RoundCap))
-        for factor in (0.24, 0.40):
-            r = rect.width() * factor
-            painter.drawArc(QRectF(cx - r, cy - r, r * 2, r * 2), 0, 90 * 16)
+        painter.setBrush(QColor("#718572"))
+        for _ in range(6):
+            painter.drawRoundedRect(QRectF(-9, -11, 13, 5), 1, 1)
+            painter.rotate(60)
+
+    def glyph(name):
+        """Draw toolbar icons on a 24-unit grid at double resolution."""
+        paths = {
+            "pause": [[(8,5),(8,19)], [(16,5),(16,19)]],
+            "play": [[(6,4),(19,12),(6,20),(6,4)]],
+            "minus": [[(5,12),(19,12)]],
+            "plus": [[(5,12),(19,12)],[(12,5),(12,19)]],
+            "fit": [[(3,6),(21,6),(21,18),(3,18),(3,6)],[(8,12),(16,12)]],
+            "full": [[(4,10),(4,4),(10,4)]],
+            "exit": [[(4,10),(10,10),(10,4)]],
+            "photo": [[(3,7),(8,7),(10,4),(14,4),(16,7),(21,7),(21,20),(3,20),(3,7)]],
+            "expand": [[(15,5),(8,12),(15,19)]],
+            "collapse": [[(9,5),(16,12),(9,19)]],
+            "save": [[(12,3),(12,15)],[(7,10),(12,15),(17,10)],[(4,16),(4,20),(20,20),(20,16)]],
+        }
+        pix = QPixmap(48,48)
+        pix.fill(Qt.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.scale(2,2)
+        ink = "#606060" if name in ("expand", "collapse") else "#49453e"
+        painter.setPen(QPen(QColor("#ffffff" if name == "save" else ink),
+                            3 if name == "pause" else 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        for _ in range(4 if name in ("full", "exit") else 1):
+            for points in paths[name]:
+                path = QPainterPath()
+                path.moveTo(*points[0])
+                for point in points[1:]:
+                    path.lineTo(*point)
+                painter.drawPath(path)
+            if name in ("full", "exit"):
+                painter.translate(24,0)
+                painter.rotate(90)
+        if name == "photo":
+            painter.drawEllipse(QRectF(8.5,9,7,7))
+        painter.end()
+        return QIcon(pix)
 
     class Mark(QWidget):
         def __init__(self):
@@ -779,14 +869,132 @@ def run_preview(argv):
             painter = QPainter(self)
             draw_mark(painter, QRectF(self.rect()))
 
+    class NetworkTree(QWidget):
+        """按父子关系排列节点，先画普通连线，再覆盖当前视频路径。"""
+        ROLE_COLORS = {
+            "gateway": ("#fff0bd", "#725320", "#e9ca79"),
+            "relay": ("#d6f4e9", "#236052", "#95d9c1"),
+            "camera": ("#ffebe3", "#874638", "#efb8a9"),
+        }
+
+        def __init__(self, selector, inspect):
+            super().__init__()
+            self.setObjectName("tree")
+            self.selector = selector
+            self.inspect = inspect
+            self.buttons = {}
+            self.edges = []
+
+        def choose(self, addr):
+            if addr == "unknown":
+                return
+            index = self.selector.findData(addr)
+            if index >= 0:
+                self.selector.setCurrentIndex(index)
+            self.inspect(addr)
+
+        def render_nodes(self, snapshot, available, src, now, numbers, compact):
+            children = {}
+            states = {}
+            active = set()
+            for addr in sorted(snapshot.keys() | available):
+                chain, state = reported_path(snapshot, addr, now)
+                states[addr] = state
+                if state == "ok":
+                    parent = chain[1] if len(chain) > 1 else "host"
+                    if addr == src:
+                        active.update(chain + ["host"])
+                else:
+                    parent = "unknown"
+                children.setdefault(parent, []).append(addr)
+
+            # Each subtree owns a horizontal span. Parents sit over their children.
+            spacing = 49 if compact else 68
+            positions = {}
+            edges = []
+            def place(addr, column, row):
+                start = column
+                for child in children.get(addr, []):
+                    column = place(child, column, row + 1)
+                column = max(column, start + 1)
+                x = (start + column) * 63
+                y = 4 + row * spacing
+                positions[addr] = x, y
+                for child in children.get(addr, []):
+                    cx, cy = positions[child]
+                    edges.append((x, y + 36, cx, cy, child in active))
+                return column
+
+            columns = place("host", 0, 0)
+            height = max(y for _, y in positions.values()) + 50
+            # Never draw a link when the reported ancestry cannot be verified.
+            if "unknown" in children:
+                positions["unknown"] = columns * 63, height
+                for i, addr in enumerate(children["unknown"]):
+                    positions[addr] = (i % columns) * 126 + 63, height + 46 + (i // columns) * 52
+                height = max(y for _, y in positions.values()) + 50
+            self.edges = sorted(edges, key=lambda edge: edge[-1])
+            for addr in self.buttons.keys() - positions.keys():
+                self.buttons.pop(addr).deleteLater()
+            for addr, (x, y) in positions.items():
+                if addr not in self.buttons:
+                    btn = self.buttons[addr] = QPushButton(self)
+                    btn.setFocusPolicy(Qt.NoFocus)
+                    btn.clicked.connect(lambda checked, key=addr: self.choose(key))
+                    btn.show()
+                btn = self.buttons[addr]
+                btn.setGeometry(x - 50, y, 100, 36)
+                tip = ""
+                if addr == "host":
+                    title = "host"
+                elif addr == "unknown":
+                    title = "unverified"
+                else:
+                    _, role, level, parent = snapshot.get(addr, (0, "node", 0, ""))
+                    title = "gateway" if role == "gateway" else f"{role} {numbers[addr]:02d}"
+                    tip = f"MAC  {addr.upper()}"
+                    if level and role != "gateway":
+                        tip += f"\nL{level}    {telemetry[addr][0]} dBm\nParent  {parent.upper()}"
+                    if states[addr] != "ok":
+                        tip += "\n" + states[addr].replace("_", " ")
+                btn.setText(title)
+                btn.setToolTip(tip)
+                btn.setProperty("selectable", addr != "unknown")
+                btn.setCursor(Qt.PointingHandCursor if addr != "unknown" else Qt.ArrowCursor)
+                if addr == "host":
+                    bg, fg, border = "transparent", "#49453e", "transparent"
+                elif addr == "unknown" or states[addr] != "ok":
+                    bg, fg, border = "#ffe2dc", "#923d3e", "#f6aaa1"
+                else:
+                    bg, fg, border = self.ROLE_COLORS[role]
+                if addr == src:
+                    bg, fg, border = "#ffc9b8", "#70362b", "#db8876"
+                style = (f"QPushButton {{background:{bg};color:{fg};border:1px solid {border};"
+                         "padding:0;font-size:12px;border-radius:9px;}"
+                         "QPushButton[selectable=true]:hover {border:1px solid #db8876;}")
+                if btn.styleSheet() != style:
+                    btn.setStyleSheet(style)
+            self.resize(columns * 126, height)
+            self.update()
+
+        def paintEvent(self, event):
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            for x, top, cx, bottom, active in self.edges:
+                mid = (top + bottom) / 2
+                path = QPainterPath()
+                path.moveTo(x, top)
+                path.cubicTo(x, mid + 5, cx, mid - 5, cx, bottom)
+                painter.setPen(QPen(QColor("#e68199" if active else "#d9d4ca"), 2 if active else 1.5))
+                painter.drawPath(path)
+
     class Viewer(QMainWindow):
-        PAD = 14
 
         def __init__(self):
             super().__init__()
             self.setWindowTitle("Argus · 实时图传")
             self.setMinimumSize(640, 420)
-            self.resize(844, min(844, QApplication.primaryScreen().availableGeometry().height()-70))
+            self.resize(min(1140, QApplication.primaryScreen().availableGeometry().width()), min(844, QApplication.primaryScreen().availableGeometry().height()-70))
             icon = QPixmap(64, 64)
             icon.fill(Qt.transparent)
             painter = QPainter(icon)
@@ -794,70 +1002,39 @@ def run_preview(argv):
             painter.end()
             self.setWindowIcon(QIcon(icon))
             self.setStyleSheet("""
-                QWidget {color:#3e4237; font:14px "Noto Sans CJK SC";}
-                QMainWindow, QWidget#root {background:#f4f5ef;}
-                QFrame#header {background:#fbfcf8; border:none;
-                               border-bottom:1px solid #e4e7dc;}
-                QLabel#brand {font:bold 17px "DejaVu Sans"; color:#2c3027;}
-                QLabel#camera {background:#f3f5ee; color:#5d6351;
-                               border:1px solid #dfe3d6; border-radius:9px;
-                               padding:4px 10px; font-size:12px;}
-                QLabel#info {color:#666c59; font-size:13px;}
-                QLabel#info[error="true"] {color:#ad4b34; font-weight:600;}
-                QLabel#link {border-radius:12px; padding:4px 12px; font-size:12px;
-                             font-weight:600; border:1px solid #d9dcd1;
-                             background:#e9ebe3; color:#6e7365;}
-                QLabel#link[state="streaming"] {background:#e2efd4; color:#48652f;
-                                           border-color:#cde1b9;}
-                QLabel#link[state="paused"] {background:#f7edd8; color:#8a6225;
-                                             border-color:#ebd9b5;}
-                QLabel#link[state="idle"] {background:#e9ebe3; color:#6e7365;
-                                           border-color:#d9dcd1;}
-                QPushButton {background:transparent; border:none; border-radius:9px;
-                             min-height:34px; color:#4b5043; padding:0 12px;
-                             font-size:13px;}
-                QPushButton:hover {background:#e7eadf; color:#33382b;}
-                QPushButton:pressed {background:#dce1d0;}
-                QFrame#group {background:#eef0e8; border:1px solid #e0e3d8;
-                              border-radius:11px;}
-                QFrame#group QPushButton {min-height:30px; padding:0 10px;
-                                          border-radius:8px;}
-                QFrame#group QPushButton#zoom {font:17px "DejaVu Sans"; padding:0 9px;
-                                               min-width:30px;}
-                QPushButton#zoom {font:17px "DejaVu Sans"; padding:0 9px; min-width:30px;}
-                QPushButton#save {background:#667150; color:#f8f9f4; padding:0 16px;
-                                  font-weight:600;}
-                QPushButton#save:hover {background:#566043; color:#ffffff;}
-                QPushButton#save:pressed {background:#4b543a;}
-                QToolTip {background:#343a2c; color:#f4f6ee; padding:5px 7px;
-                          border:none;}
-                QScrollArea#stage {background:#181a16; border:1px solid #2b2e26;
-                                   border-radius:14px;}
-                QScrollArea#stage::corner {background:transparent; border:none;}
-                QWidget#stageViewport {background:#181a16; border-radius:13px;}
-                QLabel#image {background:transparent; border:none; color:#9ea495;
-                              font-size:15px;}
-                QLabel#toast {background:rgba(24,27,22,238); color:#f1f3ea;
-                              border:1px solid rgba(255,255,255,30); border-radius:11px;
-                              padding:8px 16px; font-size:13px;}
-                QLabel#toast[error="true"] {background:rgba(126,49,33,246);
-                                            border-color:rgba(255,255,255,40);}
-                QScrollBar:vertical {background:transparent; width:10px;
-                                     margin:6px 2px;}
-                QScrollBar::handle:vertical {background:#4c5343; border-radius:4px;
-                                             min-height:32px;}
-                QScrollBar::handle:vertical:hover {background:#616a54;}
-                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0;}
-                QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-                    background:transparent;}
-                QScrollBar:horizontal {background:transparent; height:10px;
-                                       margin:2px 6px;}
-                QScrollBar::handle:horizontal {background:#4c5343; border-radius:4px;
-                                               min-width:32px;}
-                QScrollBar::handle:horizontal:hover {background:#616a54;}
-                QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {width:0;}
-                QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
-                    background:transparent;}
+                QWidget {color:#403c37;font:13px "Noto Sans CJK SC";}
+                QMainWindow, QWidget#root, QFrame#header, QWidget#bar, QFrame#sidebar,
+                QScrollArea, QWidget#tree {background:#fffbf3;}
+                QFrame#details {background:#f3efe6;border-radius:9px;}
+                QFrame#details QLabel {font-size:12px;}
+                QPushButton#dismiss {min-height:22px;padding:0 5px;font-size:17px;}
+                QLabel#brand {font:bold 17px "DejaVu Sans";letter-spacing:2px;}
+                QLabel#camera {color:#70695e;font-size:12px;}
+                QLabel#info {font:12px "DejaVu Sans Mono","Noto Sans CJK SC";color:#5d574f;}
+                QLabel#link {font-weight:bold;color:#736f67;}
+                QLabel#link[state="streaming"] {color:#5e755f;}
+                QLabel#info[error="true"], QLabel#link[state="paused"] {color:#a64458;}
+                QComboBox {background:transparent;border:0;padding:4px 6px;font-weight:bold;}
+                QComboBox:hover {background:#f1ede3;border-radius:6px;}
+                QPushButton {color:#49453e;}
+                QPushButton:hover {background:#f1ede3;}
+                QComboBox QAbstractItemView {background:#fffbf3;selection-background-color:#514d45;}
+                QScrollArea {border:none;}
+                QScrollArea#stage, QWidget#stageViewport {background:#1b1a18;}
+                QLabel#image {background:transparent;color:#e8e3d9;}
+                QPushButton {border:none;min-height:34px;padding:0 9px;border-radius:6px;}
+                QPushButton:checked {background:#eae6da;}
+                QPushButton:pressed {background:#e5dfd2;}
+                QPushButton#save {background:#5e755f;color:white;font-weight:bold;padding:0 15px;}
+                QPushButton#save:hover {background:#495f4d;}
+                QToolTip, QLabel#toast {background:#514d45;color:white;padding:7px 12px;border-radius:6px;}
+                QLabel#toast[error="true"] {background:#9c4756;}
+                QScrollBar {background:#f2ede4;border:none;}
+                QScrollBar:vertical {width:8px;}
+                QScrollBar:horizontal {height:8px;}
+                QScrollBar::handle {background:#c2bcb2;border-radius:4px;}
+                QScrollBar::add-line, QScrollBar::sub-line {width:0;height:0;}
+                QScrollBar::add-page, QScrollBar::sub-page {background:transparent;}
             """)
             body = QWidget()
             body.setObjectName("root")
@@ -868,17 +1045,16 @@ def run_preview(argv):
             header_bar = QFrame()
             header_bar.setObjectName("header")
             header = QHBoxLayout(header_bar)
-            header.setContentsMargins(18, 12, 18, 12)
-            header.setSpacing(12)
+            header.setContentsMargins(18, 8, 18, 8)
+            header.setSpacing(10)
             layout.addWidget(header_bar)
             header.addWidget(Mark())
-            brand = QLabel("Argus")
+            brand = QLabel("ARGUS")
             brand.setObjectName("brand")
             header.addWidget(brand)
             self.camera = QLabel("VD55G1   ·   804 × 704")
             self.camera.setObjectName("camera")
-            self.camera.setVisible(self.width() >= 700)
-            header.addWidget(self.camera)
+            self.camera.setVisible(self.width() >= 780)
             header.addStretch()
             self.info = QLabel()
             self.info.setObjectName("info")
@@ -887,26 +1063,73 @@ def run_preview(argv):
             self.link.setObjectName("link")
             self.link.setProperty("state", "idle")
             header.addWidget(self.link)
-            stage = QVBoxLayout()
-            stage.setContentsMargins(16, 14, 16, 10)
+            self.selector = QComboBox()
+            self.selector.setMinimumContentsLength(6)
+            self.selector.setMinimumWidth(96)
+            self.selector.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+            self.selector.setPlaceholderText("等待视频源")
+            self.selector.currentIndexChanged.connect(
+                lambda _: self.select_source(self.selector.currentData()))
+            header.insertWidget(2, self.selector)
+            self.next_refresh = 0
+            stage = QHBoxLayout()
+            stage.setSpacing(0)
+            stage.setContentsMargins(0, 0, 0, 0)
             layout.addLayout(stage, 1)
+            self.node_numbers = {}
+            self.inspected = None
+            self.routes = NetworkTree(self.selector, self.inspect_node)
+            panel = QFrame()
+            panel.setObjectName("sidebar")
+            panel.setFixedWidth(282)
+            sidebar = QVBoxLayout(panel)
+            sidebar.setContentsMargins(6, 14, 6, 12)
+            self.network_scroll = QScrollArea()
+            self.network_scroll.setAlignment(Qt.AlignCenter)
+            self.network_scroll.setWidget(self.routes)
+            self.focused_node = None
+            sidebar.addWidget(self.network_scroll, 1)
+            self.details = QFrame()
+            self.details.setObjectName("details")
+            card = QVBoxLayout(self.details)
+            card.setContentsMargins(12, 5, 10, 10)
+            card.setSpacing(2)
+            caption = QHBoxLayout()
+            self.node_title = QLabel()
+            caption.addWidget(self.node_title, 1)
+            close = QPushButton("×")
+            close.setObjectName("dismiss")
+            close.setToolTip("Close details")
+            close.clicked.connect(lambda: self.inspect_node(None))
+            caption.addWidget(close)
+            card.addLayout(caption)
+            self.node_info = QLabel()
+            self.node_info.setTextFormat(Qt.PlainText)
+            self.node_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            self.node_info.setWordWrap(True)
+            card.addWidget(self.node_info)
+            sidebar.addWidget(self.details)
+            self.details.hide()
+            panel.hide()
             self.area = QScrollArea()
             self.area.setObjectName("stage")
             self.area.setFrameShape(QFrame.NoFrame)
             self.area.setAlignment(Qt.AlignCenter)
             self.area.setWidgetResizable(False)
             viewport = self.area.viewport()
+            viewport.installEventFilter(self)
             viewport.setObjectName("stageViewport")
             viewport.setAttribute(Qt.WA_StyledBackground, True)
             self.image = QLabel(empty_state)
             self.image.setObjectName("image")
             self.image.setAlignment(Qt.AlignCenter)
-            self.image.setContentsMargins(self.PAD, self.PAD, self.PAD, self.PAD)
             self.area.setWidget(self.image)
-            stage.addWidget(self.area)
+            stage.addWidget(self.area, 1)
+            stage.addWidget(panel)
             controls_bar = QWidget()
+            controls_bar.setObjectName("bar")
             controls = QHBoxLayout(controls_bar)
-            controls.setContentsMargins(16, 8, 16, 14)
+            controls.setContentsMargins(16, 10, 16, 10)
             controls.setSpacing(8)
             layout.addWidget(controls_bar)
 
@@ -921,24 +1144,45 @@ def run_preview(argv):
                 parent.addWidget(btn)
                 return btn
 
-            self.pause = button(controls, "暂停", "暂停显示，后台继续接收（空格）", self.toggle)
+            def tool(row, name, tip, action, text=""):
+                btn = button(row, text, tip, action, name)
+                btn.setIcon(glyph(name))
+                btn.setAccessibleName(tip)
+                return btn
+
+            self.topology = QPushButton(viewport)
+            self.topology.setFixedSize(22, 58)
+            self.topology.setCursor(Qt.PointingHandCursor)
+            self.topology.setCheckable(True)
+            self.topology.setStyleSheet("""
+                QPushButton {background:#e6e6e6;padding:0;border-radius:0;
+                             border-top-left-radius:7px;border-bottom-left-radius:7px;}
+                QPushButton:hover, QPushButton:focus {background:#d6d6d6;}
+                QPushButton:pressed {background:#c6c6c6;}
+            """)
+
+            def toggle_panel(opened):
+                panel.setVisible(opened)
+                self.focused_node = None
+                label = "Hide topology" if opened else "Show topology"
+                self.topology.setIcon(glyph("collapse" if opened else "expand"))
+                self.topology.setToolTip(label)
+                self.topology.setAccessibleName(label)
+
+            self.topology.toggled.connect(toggle_panel)
+            toggle_panel(False)
+            self.pause = tool(controls, "pause", "暂停显示，后台继续接收（空格）", self.toggle)
+            controls.addWidget(self.camera)
             controls.addStretch()
-            group = QFrame()
-            group.setObjectName("group")
-            group_layout = QHBoxLayout(group)
-            group_layout.setContentsMargins(2, 2, 2, 2)
-            group_layout.setSpacing(2)
-            controls.addWidget(group)
+            tool(controls, "minus", "缩小画面（−）", lambda: self.zoom(.8))
+            tool(controls, "fit", "自动缩放（0）· 拓扑展开时铺满，收起时显示完整画面", self.reset)
+            button(controls, "1:1", "原始像素（1）", self.original)
+            tool(controls, "plus", "放大画面（+）", lambda: self.zoom(1.25))
             controls.addStretch()
-            button(group_layout, "−", "缩小画面（−）", lambda: self.zoom(0.8), "zoom")
-            self.fit = button(group_layout, "适应窗口", "完整显示画面并重置缩放（0）", self.reset)
-            button(group_layout, "+", "放大画面，滚动查看局部（+）", lambda: self.zoom(1.25), "zoom")
-            button(group_layout, "1:1", "按原始像素显示（1）", self.original)
-            self.full = button(controls, "全屏", "切换全屏显示（F11）", self.fullscreen)
-            button(controls, "截图", "保存当前原始分辨率画面到 host/data（S）", self.save)
+            self.full = tool(controls, "full", "全屏（F11）", self.fullscreen)
+            tool(controls, "photo", "截图（S）", self.save)
             self.keep = False
-            button(controls, "保存并关闭", "导出所有视频源的 MP4 并保存原始数据（Ctrl+S）",
-                   self.save_session, "save")
+            tool(controls, "save", "导出所有机位并保存原始数据（Ctrl+S）", self.save_session, "  保存并关闭")
             self.paused = False
             self.scale = None
             self.frame = self.latest = None
@@ -965,7 +1209,8 @@ def run_preview(argv):
 
         def toggle(self):
             self.paused = not self.paused
-            self.pause.setText("继续" if self.paused else "暂停")
+            self.pause.setIcon(glyph("play" if self.paused else "pause"))
+            self.pause.setAccessibleName("继续" if self.paused else "暂停")
             self.pause.setToolTip("回到最新画面（空格）" if self.paused else "暂停显示，后台继续接收（空格）")
             if not self.paused:
                 self.frame = self.latest
@@ -976,7 +1221,8 @@ def run_preview(argv):
                 self.showNormal()
             else:
                 self.showFullScreen()
-            self.full.setText("退出全屏" if self.isFullScreen() else "全屏")
+            self.full.setToolTip("退出全屏（F11）" if self.isFullScreen() else "全屏（F11）")
+            self.full.setIcon(glyph("exit" if self.isFullScreen() else "full"))
 
         def reset(self):
             self.scale = None
@@ -993,10 +1239,18 @@ def run_preview(argv):
             self.scale = max(.25, min(4, base * factor))
             self.draw()
 
+        def eventFilter(self, obj, event):
+            if event.type() == event.Resize and hasattr(self, "frame"):
+                self.topology.move(obj.width() - self.topology.width(),
+                                   (obj.height() - self.topology.height()) // 2)
+                self.topology.raise_()
+                QTimer.singleShot(0, self.draw)
+            return super().eventFilter(obj, event)
+
         def resizeEvent(self, event):
             super().resizeEvent(event)
             if hasattr(self, "camera"):
-                self.camera.setVisible(self.width() >= 700)
+                self.camera.setVisible(self.width() >= 780)
             if hasattr(self, "frame"):
                 QTimer.singleShot(0, self.draw)
             if hasattr(self, "toast"):
@@ -1006,13 +1260,18 @@ def run_preview(argv):
             if self.frame is None:
                 return
             size = self.area.viewport().size()
-            avail_w = max(1, size.width() - 2*self.PAD)
-            avail_h = max(1, size.height() - 2*self.PAD)
-            scale = self.scale or min(avail_w/804, avail_h/704)
-            pix = QPixmap.fromImage(self.frame).scaledToWidth(
-                max(1, int(804*scale)), Qt.SmoothTransformation)
+            if size.isEmpty():
+                return
+            pix = QPixmap.fromImage(self.frame)
+            if self.scale is None:
+                # Let the centered label clip overflow without creating scroll bars.
+                mode = Qt.KeepAspectRatioByExpanding if self.topology.isChecked() else Qt.KeepAspectRatio
+                pix = pix.scaled(size, mode, Qt.SmoothTransformation)
+                self.image.resize(size)
+            else:
+                pix = pix.scaledToWidth(max(1, round(804*self.scale)), Qt.SmoothTransformation)
+                self.image.resize(pix.size())
             self.image.setPixmap(pix)
-            self.image.resize(pix.width() + 2*self.PAD, pix.height() + 2*self.PAD)
 
         def place_toast(self):
             if not self.toast.isVisible():
@@ -1046,10 +1305,82 @@ def run_preview(argv):
             except OSError as exc:
                 self.show_toast(f"保存失败   {exc}", error=True)
 
+        def select_source(self, addr):
+            nonlocal selection
+            if not addr or addr == selection[0]:
+                return
+            selection = (addr, selection[1] + 1)
+            self.frame = self.latest = None
+            self.image.setText("等待新机位画面…")
+            self.image.adjustSize()
+            self.start = time.monotonic()
+            self.last = self.count = self.fps = self.next_refresh = 0
+            if self.paused:
+                self.toggle()
+
+        def inspect_node(self, addr):
+            self.inspected = addr
+            self.details.setVisible(addr is not None)
+            self.focused_node = None
+            self.refresh_routes()
+
+        def refresh_details(self, snapshot, now):
+            addr = self.inspected
+            self.node_title.setText(f"<b>{self.routes.buttons[addr].text()}</b>")
+            if addr == "host":
+                self.node_info.setText(f"USB   {port}\nVideo sources   {self.selector.count()}")
+                return
+            lines = [f"MAC   {addr.upper()}"]
+            if addr in snapshot:
+                seen, role, level, parent = snapshot[addr]
+                rssi, passed, drops = telemetry[addr]
+                chain, state = reported_path(snapshot, addr, now)
+                route = f"{len(chain)-1} hops" if state == "ok" else state.replace("_", " ")
+                if role == "gateway":
+                    lines.append(f"USB   host     ·     L{level}")
+                else:
+                    lines.append(f"Parent   {parent.upper()}     ·     {rssi} dBm")
+                    lines.append(f"L{level}     ·     {route}")
+                lines.append(f"Passed   {passed}     ·     Drops   {drops}")
+                age = (now - seen) / 1e9
+                lines.append(f"Heartbeat   {age:.1f}s ago" + ("   ·   stale" if age > 3 else ""))
+            else:
+                lines.append("Waiting for heartbeat")
+            self.node_info.setText("\n".join(lines))
+
+        def refresh_routes(self):
+            snapshot = nodes.copy()
+            now = time.monotonic_ns()
+            available = sources.copy()
+            for addr in (*available, *snapshot):
+                if addr not in self.node_numbers and (addr in available or snapshot[addr][1] != "gateway"):
+                    self.node_numbers[addr] = len(self.node_numbers) + 1
+            for addr in available:
+                if self.selector.findData(addr) < 0:
+                    self.selector.addItem(f"机位 {self.node_numbers[addr]:02d}", addr)
+                    self.selector.setItemData(self.selector.count()-1, addr, Qt.ToolTipRole)
+            src = selection[0]
+            if src and self.selector.currentIndex() < 0:
+                self.selector.setCurrentIndex(self.selector.findData(src))
+            self.selector.setToolTip(src or "等待视频源")
+            self.routes.render_nodes(snapshot, set(available), src, now, self.node_numbers,
+                                     self.inspected is not None)
+            if self.inspected:
+                self.refresh_details(snapshot, now)
+            selected = self.routes.buttons.get(self.inspected or src)
+            if selected and self.routes.isVisible():
+                focus = (self.inspected or src, selected.pos())
+                if focus != self.focused_node:
+                    self.network_scroll.ensureWidgetVisible(selected, 8, 8)
+                    self.focused_node = focus
+
         def update_video(self):
             now = time.monotonic()
             try:
-                self.latest = frames.get_nowait()
+                token, frame = frames.get_nowait()
+                if token != selection[1]:
+                    return
+                self.latest = frame
                 self.last = now
                 self.count += 1
                 if not self.paused:
@@ -1062,9 +1393,14 @@ def run_preview(argv):
                 self.start, self.count = now, 0
             if self.toast.isVisible() and now >= self.toast_until:
                 self.toast.hide()
-            src = status.get("source", "")
-            level, rssi, parent = status.get(src, (0, "—", "—"))
-            route = {0:"等待拓扑", 2:"单跳直连"}.get(level, f"{level-1} 跳")
+            if now >= self.next_refresh:
+                self.refresh_routes()
+                self.next_refresh = now + .25
+            src = selection[0]
+            _, _, level, parent = nodes.get(src, (0, "", 0, "—"))
+            chain, state = reported_path(nodes, src, time.monotonic_ns())
+            route = f"{len(chain)-1} 跳" if state == "ok" else "待确认"
+            rssi = telemetry[src][0] if state == "ok" else "—"
             if self.paused:
                 state, label = "paused", "暂停"
             elif now - self.last < 1:
@@ -1081,36 +1417,47 @@ def run_preview(argv):
                 self.info.setProperty("error", has_error)
                 self.info.style().unpolish(self.info)
                 self.info.style().polish(self.info)
+            rate = f"{self.fps:.1f}" if self.fps or not self.count else "—"
             self.info.setText("连接异常" if has_error else
-                              f"{route}    ·    {rssi} dBm    ·    {self.fps:.1f} fps")
+                              f"{route}  ·  {rssi} dBm  ·  {rate} fps")
             self.info.setToolTip(str(errors[0]) if has_error else
                                  f"视频源   {src or '—'}\n父节点   {parent}\n网络层级   {level or '—'}")
 
     app = QApplication([])
-    decoder = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-probesize", "32",
-        "-analyzeduration", "0", "-threads", "1", "-f", "h264", "-i", "pipe:0",
-        "-pix_fmt", "gray", "-vsync", "0", "-f", "rawvideo", "pipe:1"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    def start_decoder(token):
+        proc = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-probesize", "32",
+            "-analyzeduration", "0", "-threads", "1", "-f", "h264", "-i", "pipe:0",
+            "-pix_fmt", "gray", "-vsync", "0", "-f", "rawvideo", "pipe:1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        threading.Thread(target=decode, args=(proc.stdout, token), daemon=True).start()
+        return proc
+
+    def close_decoder(proc):
+        proc.kill()
+        proc.wait()
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+
+    decoder = start_decoder(generation)
     viewer = Viewer()
+    worker = None
     try:
         DATA.mkdir(mode=0o700, exist_ok=True)
         # 临时目录与归档放在同一文件系统，保存时只需重命名。
         temp = Path(tempfile.mkdtemp(prefix=".preview-", dir=DATA))
         staging = temp / "preview"
         worker = threading.Thread(target=record)
-        threading.Thread(target=decode, args=(decoder.stdout,), daemon=True).start()
         worker.start()
         viewer.show()
         code = app.exec_()
     finally:
         stop.set()
-        decoder.terminate()
-        try:
-            decoder.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            decoder.kill()
-            decoder.wait()
-    worker.join()
+        decoder.kill()
+        if worker and worker.ident is not None:
+            worker.join()
+        close_decoder(decoder)
     if viewer.keep:
         try:
             dest = output(args.out)

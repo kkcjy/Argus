@@ -44,14 +44,21 @@ python3 -B host/meshvision.py
 
 ## Wi-Fi 回传
 
-在仓库根目录执行。gateway 与 camera 两个节点即可组成单跳链路；需要多跳时在中间加入 relay（带摄像头并转发下游，可多层）。已经烧录过的设备直接上电。烧录时只让目标 C6 挂载到 WSL；多块板时用 --busid 指定目标（i-j 仅为示例，每块板换成实际总线号）。
+**一块地面网关，多块通用机载板。** 已烧录相同版本和正确角色时，直接运行预览即可。首次部署或升级反馈协议时，先更新网关，再逐个更新机载板。使用同一份实验密钥，保持 WSL 只挂载当前目标 C6。下列命令从仓库根目录执行，分别把 `i-j` 换成目标板的实际总线号。
+
+地面板只执行这一条。
 
 ```bash
 ./firmware/FLASH-C6.sh --mode gateway --busid i-j
-./firmware/FLASH-C6.sh --mode camera --busid i-j
-./firmware/FLASH-C6.sh --mode relay --busid i-j
-python3 -B host/meshvision.py
 ```
+
+每块需要自动选父并允许其他节点接入的机载板执行这一条。
+
+```bash
+./firmware/FLASH-C6.sh --mode relay --busid i-j
+```
+
+如果某机位只能作为叶子，将该板命令中的 `relay` 换成 `camera`。省略 `--mode` 会进入直连调试模式。接收时电脑只连接地面板，按[桌面实时预览](#桌面实时预览)启动并保存录像。
 
 ### 录像文件
 
@@ -61,7 +68,14 @@ python3 -B host/meshvision.py
 
 ### 链路诊断
 
-只需电脑连接 gateway。gateway 监听 UDP 192.168.101.1:5004。飞行节点自动选择父节点，当前最大层级 4（含网关），relay 可多层转发，camera 不接收下游。节点状态写入 nodes.csv，按 parent 对照其他节点的 mac 追踪路径。passed 和 drops 是固件本地计数，底层中继转发不计入 passed。gateway 重启后接收器会重试原路径，WSL 若失去设备挂载需重新 attach。
+只需电脑连接 gateway。gateway 监听 UDP 192.168.101.1:5004。飞行节点自动选择父节点，当前最大层级 4（含网关），relay 可多层转发，camera 不接收下游。推断的上行路径写入 paths.csv，节点状态写入 nodes.csv，按 parent 对照其他节点的 mac 追踪路径。passed 和 drops 是固件本地计数，底层中继转发不计入 passed。gateway 重启后接收器会重试原路径，WSL 若失去设备挂载需重新 attach。
+
+| 现象 | 核对方法 |
+| --- | --- |
+| 只有网关状态 | 确认机载板的角色、供电和密钥。检查沿途是否有可接入的 relay。仅有网关心跳无法定位相机启动阶段。 |
+| 有机载心跳但无完整帧 | 对比源端 passed 是否增长。长期不变时检查 Apollo 和 SPI，持续增长时再查网关计数与 delivery.csv 的缺片记录。 |
+| 画面变慢 | 查看源端 UART 的发送份额变化和网关 drops，结合各源完整帧率排查无线拥塞与 USB 堵塞。 |
+| 路径暂时不完整 | 查看[路径状态定义](ESR32-C6/README.md#路径状态)，比较后续心跳和视频帧，避免凭单行记录判断断链。 |
 
 每个设备和启动会话独立保存上下半幅、delivery.csv。summary.json 汇总完整帧、不完整帧和可观察的 RTP 序号空洞，实际帧率以接收时间和帧计数为准。新协议要求网关、视频源和接收端一起更新。
 

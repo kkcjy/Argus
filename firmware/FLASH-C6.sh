@@ -8,7 +8,7 @@
 # 模式：
 #   debug    等待 USB 发送 BOOT 0 后直接输出视频（默认，不组网）
 #   gateway  和主机直连的地面网关，不带摄像头（Mesh 根节点）
-#   relay    带摄像头并中继下游节点，可多层
+#   relay    通用机载节点，自动选父、发送本机视频并转发下游，推荐用于多机组网
 #   camera   只带摄像头的飞行节点（Mesh 叶子，不接收下游）
 #
 # 参数：
@@ -16,8 +16,9 @@
 #   --busid i-j     Windows usbipd 的总线号，i-j 仅为示例；省略时使用唯一的 C6 设备
 #   --help, -h      打印本说明
 #
-# 烧录会自动编译。当前没有指定 Mesh 层级的参数：gateway 固定为 Level 1，
-# relay 和 camera 由 Mesh-Lite 自动选择父节点和层级。
+# 每块板只选一个角色。升级反馈协议时先更新 gateway，再依次更新机载板。
+# gateway 固定为第 1 层。relay 和 camera 由 Mesh-Lite 自动选择父节点和层级。
+# 核对 USB 序列号后再烧录，录像路径中的设备标识使用 AP MAC。
 # 烧录前关闭预览、直连采集和串口监视器，避免其他进程读走烧录响应。
 # 设备在 WSL 挂载期间由 Linux 使用；烧录完成后可在 PowerShell 执行 usbipd detach。
 set -eo pipefail

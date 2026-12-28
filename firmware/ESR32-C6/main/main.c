@@ -14,6 +14,7 @@
 #include "esp_timer.h"
 #include "lab_key.h"
 #include "video.h"
+#include "uplink.h"
 #include "driver/gpio.h"
 #include "esp_random.h"
 
@@ -21,7 +22,9 @@
 _Static_assert(sizeof(LAB_KEY) >= 9 && sizeof(LAB_KEY) <= 64, "LAB_KEY must be 8..63 bytes");
 static uint8_t pkt[MAX_PKT + 1];
 static uint8_t output[MAX_PKT + 10];
-static unsigned drops, passed;
+// Source: attempted includes send failures, passed counts successful sends.
+// Gateway: passed counts received video packets before checking USB delivery.
+static unsigned drops, passed, attempted;
 
 static bool read_exact(uint8_t *p, size_t n) {
     while (n) {
@@ -48,15 +51,18 @@ static int from_usb(void) {
     return n;
 }
 
-static void to_usb(const void *p, int n) {
+static bool to_usb(const void *p, int n) {
     memcpy(output, "RMU1", 4);
     output[4] = n;
     output[5] = n >> 8;
     memcpy(output + 6, p, n);
     uint32_t crc = esp_rom_crc32_le(0, p, n);
     memcpy(output + 6 + n, &crc, 4);
-    if (usb_serial_jtag_write_bytes(output, n + 10, pdMS_TO_TICKS(50)) != n + 10)
+    if (usb_serial_jtag_write_bytes(output, n + 10, pdMS_TO_TICKS(50)) != n + 10) {
         drops++;
+        return false;
+    }
+    return true;
 }
 
 static uint8_t mac[6];
@@ -93,6 +99,7 @@ static void mesh(bool gateway) {
     cfg.softap_password = LAB_KEY;
     cfg.join_mesh_ignore_router_status = true;
     cfg.join_mesh_without_configured_wifi = !gateway;
+    // All relay boards may originate video and accept children. Mesh-Lite selects the parent.
     cfg.leaf_node = !strcmp(RM_MODE, "camera");
     esp_mesh_lite_init(&cfg);
     ESP_ERROR_CHECK(esp_mesh_lite_set_softap_info(name, LAB_KEY));
@@ -108,14 +115,44 @@ static void capture(bool live);
 static int video_fd;
 static struct sockaddr_in video_dest;
 static int64_t report_at;
+static uplink_t uplink;
+
+static void feedback(void) {
+    uint8_t reply[REPLY_SIZE + 1];
+    struct sockaddr_in from;
+    // Bound work per SPI poll even when several replies are queued.
+    for (unsigned i = 0; i < 4; ++i) {
+        socklen_t len = sizeof from;
+        int n = recvfrom(video_fd, reply, sizeof reply, MSG_DONTWAIT, (struct sockaddr *)&from, &len);
+        if (n < 0)
+            break;
+        if (n == REPLY_SIZE && from.sin_addr.s_addr == video_dest.sin_addr.s_addr &&
+            from.sin_port == video_dest.sin_port)
+            uplink_feedback(&uplink, reply, esp_timer_get_time());
+    }
+}
 
 static void report(bool gateway) {
     if (esp_timer_get_time() < report_at)
         return;
     report_at = esp_timer_get_time() + 1000000;
     wifi_ap_record_t ap = {0};
-    if (!gateway && esp_wifi_sta_get_ap_info(&ap) != ESP_OK)
-        return;
+    if (!gateway) {
+        unsigned previous = uplink.share;
+        feedback();
+        // A missing UDP reply alone must not trigger a scan on an associated relay.
+        bool associated = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+        if (uplink_retry(&uplink, associated, esp_timer_get_time(), esp_random() % 1000))
+            esp_mesh_lite_connect();
+        if (!associated || esp_mesh_lite_get_level() < 2)
+            return;
+        uint8_t query[QUERY_SIZE];
+        uplink_query(&uplink, attempted, esp_timer_get_time(), query);
+        if (previous != uplink.share)
+            printf("Argus video share %u/8, level %u, RSSI %d\n", uplink.share,
+                   (unsigned)esp_mesh_lite_get_level(), ap.rssi);
+        sendto(video_fd, query, sizeof query, MSG_DONTWAIT, (struct sockaddr *)&video_dest, sizeof video_dest);
+    }
     char msg[128];
     int n = snprintf(msg, sizeof msg, "STAT %02x%02x%02x%02x%02x%02x %s %u "
                      "%02x%02x%02x%02x%02x%02x %d %u %u",
@@ -130,7 +167,8 @@ static void report(bool gateway) {
 }
 
 static bool send_video(const uint8_t *p, size_t n) {
-    if (sendto(video_fd, p, n, 0, (struct sockaddr *)&video_dest, sizeof video_dest) != (int)n)
+    ++attempted; // Count local send failures as pressure on the uplink too.
+    if (sendto(video_fd, p, n, MSG_DONTWAIT, (struct sockaddr *)&video_dest, sizeof video_dest) != (int)n)
         return false;
     passed++;
     return true;
@@ -152,13 +190,23 @@ static void bridge(bool gateway) {
     ESP_ERROR_CHECK(setsockopt(video_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ? ESP_FAIL : ESP_OK);
     for (;;) {
         report(true);
-        int n = recv(video_fd, pkt, sizeof pkt, 0);
+        struct sockaddr_in from;
+        socklen_t len = sizeof from;
+        int n = recvfrom(video_fd, pkt, sizeof pkt, 0, (struct sockaddr *)&from, &len);
         if (n < 0)
             continue;
-        if (n <= MAX_PKT && n >= 5 && !memcmp(pkt, "STAT ", 5)) {
+        if (n == QUERY_SIZE && !memcmp(pkt, "AGQ1", 4)) {
+            // Reply via the NAT mapping that carried the probe, not the AP MAC.
+            uint8_t reply[REPLY_SIZE];
+            gateway_feedback(pkt, reply);
+            sendto(video_fd, reply, sizeof reply, MSG_DONTWAIT, (struct sockaddr *)&from, len);
+        } else if (n <= MAX_PKT && n >= 5 && !memcmp(pkt, "STAT ", 5)) {
             to_usb(pkt, n);
-        } else if (n > 28 && n <= MAX_PKT && pkt[0] == 0x90 && (pkt[1] & 127) == 96) {
-            to_usb(pkt, n);
+        } else if (n > 28 && n <= MAX_PKT && pkt[0] == 0x90 && (pkt[1] & 127) == 96 &&
+                   !memcmp(pkt + 12, "RM\0\3", 4)) {
+            // USB acceptance is observable here. Only the host can verify complete frames.
+            bool written = to_usb(pkt, n);
+            gateway_video(pkt + 16, written);
             passed++;
         } else {
             drops++;
@@ -170,6 +218,7 @@ static void capture(bool live) {
     static video_t state;
     memcpy(state.mac, mac, sizeof mac);
     state.session = esp_random();
+    uplink_init(&uplink, state.mac, state.session);
     state.rtp_seq[0] = esp_random();
     state.rtp_seq[1] = esp_random();
     spi_bus_config_t bus = {.mosi_io_num = 7,
@@ -214,7 +263,8 @@ static void capture(bool live) {
                 }
                 off += n;
             }
-        } else if (esp_mesh_lite_get_level() < 2 || !video_feed(&state, raw, send_video)) {
+        } else if (esp_mesh_lite_get_level() < 2 ||
+                   (uplink_admit(&uplink, raw) && !video_feed(&state, raw, send_video))) {
             drops++;
         }
         ESP_ERROR_CHECK(spi_slave_queue_trans(SPI2_HOST, t, portMAX_DELAY));
