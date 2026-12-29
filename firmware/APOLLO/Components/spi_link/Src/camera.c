@@ -2,6 +2,7 @@
 #include "board_sensor.h"
 #if FEATURE_VD55G1
 #include "board_csi.h"
+#include "board_bus.h"
 #include "cmsis_os2.h"
 #include "dcmipp.h"
 #include "dpt_codec.h"
@@ -68,8 +69,7 @@ static int camera_board_init(void)
     osc.HSEState = RCC_HSE_ON;
     if (HAL_RCC_OscConfig(&osc) != HAL_OK) return -1;
     HAL_RCC_MCOConfig(RCC_MCO1, RCC_MCO1SOURCE_HSE, RCC_MCODIV_4);
-    MX_I2C1_Init();
-    return 0;
+    return MX_I2C1_Init() == HAL_OK ? 0 : -2;
 }
 
 static void report_error(uint8_t stage, int32_t code)
@@ -174,37 +174,68 @@ void camera_task(void *argument)
     }
     while (camera_board_init()) report_error(1, -1);
 #if APOLLO_H264
-    int venc_rc = apollo_h264_init();
-    while (venc_rc) report_error(9, venc_rc);
+    int restart_encoder = 1;
 #endif
+    unsigned failed_starts = 0;
     for (;;) {
+#if APOLLO_H264
+        if (restart_encoder) {
+            int venc_rc = apollo_h264_init();
+            if (venc_rc) { report_error(9, venc_rc); continue; }
+            restart_encoder = 0;
+        }
+#endif
+        /* VD55G1_Init already pulses reset. After three attempts without
+         * a full frame, also reset the control bus and reselect the CSI mux. */
+        if (failed_starts >= 3) {
+            HAL_GPIO_WritePin(board_reset_port(cam0), board_reset_pin(cam0), GPIO_PIN_RESET);
+            HAL_I2C_DeInit(board_bus_i2c_port(cam0));
+            __HAL_RCC_I2C1_FORCE_RESET();
+            __HAL_RCC_I2C1_RELEASE_RESET();
+            osDelay((board_reset_pulse_ms(cam0) * osKernelGetTickFreq() + 999U) / 1000U);
+            if (camera_board_init()) { report_error(1, -1); continue; }
+            failed_starts = 0;
+        }
+        ++failed_starts;
         if (HAL_GPIO_ReadPin(board_csi_mux_port(cam0), board_csi_mux_pin(cam0)) !=
             board_csi_mux_level(cam0)) {
             report_error(7, -1);
             continue;
         }
-        int rc = DCMIPP_ReinitCSI();
-        if (rc != HAL_OK) {
-            report_error(8, rc);
-            HAL_DCMIPP_DeInit(&hdcmipp);
+        if (hdcmipp.State == HAL_DCMIPP_STATE_RESET) {
             MX_DCMIPP_Init();
-            continue;
+            if (hdcmipp.State == HAL_DCMIPP_STATE_RESET) {
+                report_error(8, HAL_ERROR);
+                continue;
+            }
         }
-        rc = vd55g1_stm32_init(0, VD55G1_STM32_RES_FULL_804_704, 30, VD55G1_STM32_FLIP_NONE);
+        int rc = vd55g1_stm32_init(0, VD55G1_STM32_RES_FULL_804_704, 30, VD55G1_STM32_FLIP_NONE);
         if (rc) {
             report_error(2, rc);
+            continue;
+        }
+        /* Sensor reset can latch a D-PHY control error while the data lane
+         * changes state. Re-arm CSI in standby, before requesting any frame.
+         * Keep all errors raised during streaming visible to the frame check. */
+        rc = DCMIPP_ReinitCSI();
+        if (rc != HAL_OK) {
+            report_error(8, rc);
+            (void)vd55g1_stm32_deinit();
+            HAL_DCMIPP_DeInit(&hdcmipp);
             continue;
         }
         vd55g1_stm32_set_resume_enabled(1);
         vd55g1_stm32_set_stop_poll_ms(2);
         int started = 0;
+        int first_snapshot = 1;
+        int retry_snapshot = 0;
 #if APOLLO_VIDEO
         uint32_t last_send = 0;
         int have_sent = 0;
 #endif
         for (;;) {
 #if APOLLO_VIDEO
-            if (!started)
+            if (!started || retry_snapshot)
 #endif
             {
                 SCB_CleanInvalidateDCache_by_Addr((uint32_t *)image, sizeof(image));
@@ -224,11 +255,26 @@ void camera_task(void *argument)
             const uint32_t packet_errors = DCMIPP_CSI_FLAG_SYNCERR | DCMIPP_CSI_FLAG_WDERR |
                 DCMIPP_CSI_FLAG_SPKTERR | DCMIPP_CSI_FLAG_IDERR |
                 DCMIPP_CSI_FLAG_ECCERR | DCMIPP_CSI_FLAG_CRCERR;
-            if (rc || (hdcmipp.ErrorCode & ~HAL_DCMIPP_CSI_ERROR_CECC) ||
-                (CSI->SR0 & packet_errors)) {
-                report_error(5, rc);
+            /* Discard an isolated start-of-stream line fault once. Keep the
+             * sensor streaming and require a clean, newly armed snapshot. */
+            const uint32_t primask = __get_PRIMASK();
+            __disable_irq();
+            const uint32_t errors = hdcmipp.ErrorCode & ~HAL_DCMIPP_CSI_ERROR_CECC;
+            const uint32_t packets = CSI->SR0 & packet_errors;
+            if (first_snapshot && !rc && !packets && errors == HAL_DCMIPP_CSI_ERROR_DPHY_CTRL) {
+                first_snapshot = 0;
+                retry_snapshot = 1;
+                hdcmipp.ErrorCode &= ~HAL_DCMIPP_CSI_ERROR_DPHY_CTRL;
+                __set_PRIMASK(primask);
+                continue;
+            }
+            __set_PRIMASK(primask);
+            if (rc || errors || packets) {
+                report_error(5, retry_snapshot && !rc ? -2 : rc);
                 break;
             }
+            first_snapshot = 0;
+            retry_snapshot = 0;
             meta.timestamp_ms = HAL_GetTick();
             ++meta.sequence;
             SCB_InvalidateDCache_by_Addr((uint32_t *)image, sizeof(image));
@@ -238,11 +284,11 @@ void camera_task(void *argument)
             /* The two IDRs share one output buffer. Send the top before
              * encoding the bottom, and rearm DMA only after both reads. */
             int bytes = apollo_h264_encode(image, &access_unit);
-            if (bytes <= 0) { report_error(10, bytes); break; }
+            if (bytes <= 0) { restart_encoder = 1; report_error(10, bytes); break; }
             rc = send_avc(access_unit, (unsigned)bytes, 0, &last_send, have_sent);
             if (rc) { report_error(6, rc); break; }
             bytes = apollo_h264_encode(image + AVC_HALF, &access_unit);
-            if (bytes <= 0) { report_error(10, bytes); break; }
+            if (bytes <= 0) { restart_encoder = 1; report_error(10, bytes); break; }
 #else
             y8_preview(payload, image);
             const uint32_t period = (PREVIEW_PERIOD_MS * osKernelGetTickFreq() + 999U) / 1000U;
@@ -259,7 +305,8 @@ void camera_task(void *argument)
 #else
             rc = send_image();
 #endif
-            if (rc) report_error(6, rc);
+            if (rc) { report_error(6, rc); break; }
+            failed_starts = 0;
 #if APOLLO_VIDEO
             if (arm_rc) { report_error(3, arm_rc); break; }
 #endif
@@ -268,7 +315,6 @@ void camera_task(void *argument)
         (void)vd55g1_stm32_stop();
         (void)vd55g1_stm32_deinit();
         HAL_DCMIPP_DeInit(&hdcmipp);
-        MX_DCMIPP_Init();
     }
 }
 #endif

@@ -27,7 +27,7 @@
 DCMIPP_HandleTypeDef hdcmipp;
 
 /* DCMIPP init function */
-void MX_DCMIPP_Init(void)
+static HAL_StatusTypeDef configure_dcmipp(void)
 {
 
   /* USER CODE BEGIN DCMIPP_Init 0 */
@@ -44,7 +44,7 @@ void MX_DCMIPP_Init(void)
   hdcmipp.Instance = DCMIPP;
   if (HAL_DCMIPP_Init(&hdcmipp) != HAL_OK)
   {
-    Error_Handler();
+    return HAL_ERROR;
   }
 
   /** Pipe 0 Config
@@ -54,27 +54,37 @@ void MX_DCMIPP_Init(void)
   pCSI_PipeConfig.DataTypeIDB = 0;
   if (HAL_DCMIPP_CSI_PIPE_SetConfig(&hdcmipp, DCMIPP_PIPE0, &pCSI_PipeConfig) != HAL_OK)
   {
-    Error_Handler();
+    return HAL_ERROR;
   }
   pCSI_Config.PHYBitrate = DCMIPP_CSI_PHY_BT_1000;
   pCSI_Config.DataLaneMapping = DCMIPP_CSI_PHYSICAL_DATA_LANES;
   pCSI_Config.NumberOfLanes = DCMIPP_CSI_ONE_DATA_LANE;
   if (HAL_DCMIPP_CSI_SetConfig(&hdcmipp, &pCSI_Config) != HAL_OK)
   {
-    Error_Handler();
+    return HAL_ERROR;
   }
   pPipeConfig.FrameRate = DCMIPP_FRAME_RATE_ALL;
   pPipeConfig.PixelPipePitch = 112;
   pPipeConfig.PixelPackerFormat = DCMIPP_PIXEL_PACKER_FORMAT_MONO_Y8_G8_1;
   if (HAL_DCMIPP_PIPE_SetConfig(&hdcmipp, DCMIPP_PIPE0, &pPipeConfig) != HAL_OK)
   {
-    Error_Handler();
+    return HAL_ERROR;
   }
-  HAL_DCMIPP_CSI_SetVCConfig(&hdcmipp, 0U, DCMIPP_CSI_DT_BPP8);
+  return HAL_DCMIPP_CSI_SetVCConfig(&hdcmipp, 0U, DCMIPP_CSI_DT_BPP8);
   /* USER CODE BEGIN DCMIPP_Init 2 */
 
   /* USER CODE END DCMIPP_Init 2 */
 
+}
+
+void MX_DCMIPP_Init(void)
+{
+  /* Preserve boot order. Leave the peripheral in RESET on failure so
+     the camera task can retry after the sensor and clocks settle. */
+  if (configure_dcmipp() != HAL_OK)
+  {
+    HAL_DCMIPP_DeInit(&hdcmipp);
+  }
 }
 
 void HAL_DCMIPP_MspInit(DCMIPP_HandleTypeDef* dcmippHandle)

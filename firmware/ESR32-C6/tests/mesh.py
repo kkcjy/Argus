@@ -47,6 +47,7 @@ def run(tmp):
         wire = envelope(b"STAT 020304050607 relay 3 001122334455 -62 90 0")
         wire += envelope(b"STAT 020304050608 camera 4 001122334455 -61 12 0")
         wire += envelope(b"STAT 020304050609 gateway 1 000000000000 -60 3 0")
+        wire += envelope(b"DIAG 020304050608 5 -1")
         for p in reversed(data):
             # Same SSRC and timestamp, different full MAC or boot session.
             wire += envelope(p) * 2
@@ -69,6 +70,7 @@ def run(tmp):
     assert result["complete"] == 2 and len(streams) == 3, result
     assert streams["020304050607-00000002"]["incomplete"] == 1
     assert streams["020304050607-00000001"]["duplicates"] == len(data)
+    assert "020304050608,5,-1" in (dest / "diagnostics.csv").read_text()
     nodes = (dest / "nodes.csv").read_text()
     assert "001122334455" in nodes
     assert all(mode in nodes for mode in ("gateway", "relay", "camera"))

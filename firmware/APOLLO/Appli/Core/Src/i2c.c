@@ -180,7 +180,7 @@ void HAL_I2C_MspDeInit(I2C_HandleTypeDef* i2cHandle)
 
 /* USER CODE BEGIN 1 */
 #if FEATURE_VD55G1
-void MX_I2C1_Init(void)
+HAL_StatusTypeDef MX_I2C1_Init(void)
 {
   hi2c1.Instance = I2C1;
   hi2c1.Init.Timing = 0x10C0ECFF;
@@ -191,18 +191,14 @@ void MX_I2C1_Init(void)
   hi2c1.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
   hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
   hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
-  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK)
-  {
-    Error_Handler();
-  }
+  HAL_StatusTypeDef rc = HAL_I2C_Init(&hi2c1);
+  if (rc == HAL_OK)
+    rc = HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE);
+  if (rc == HAL_OK)
+    rc = HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0);
+  if (rc != HAL_OK)
+    HAL_I2C_DeInit(&hi2c1);
+  return rc;
 }
 
 #endif

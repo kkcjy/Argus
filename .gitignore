@@ -37,3 +37,7 @@ Thumbs.db
 # Apollo build outputs are covered by firmware/APOLLO/.gitignore
 /firmware/APOLLO/.verify.log
 /firmware/APOLLO/*.signed
+
+# Local Host / C6 authentication material
+/firmware/.local/
+/firmware/flight.key

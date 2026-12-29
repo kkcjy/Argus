@@ -34,6 +34,26 @@ bool uplink_retry(uplink_t *u, bool associated, int64_t now_us, unsigned jitter_
     return retry;
 }
 
+bool camera_retry(uplink_t *u, bool associated, bool ready, int64_t now_us, unsigned jitter_ms) {
+    if (associated && !ready) {
+        // Give DHCP time to finish. Never interrupt a healthy link just
+        // because the host, video source or gateway feedback is absent.
+        u->retry_at = 0;
+        u->attempts = 0;
+        if (u->join_deadline && now_us < u->join_deadline)
+            return false;
+        bool retry = u->join_deadline != 0;
+        u->join_deadline = now_us + 20000000LL + jitter_ms * 1000LL;
+        return retry;
+    }
+    u->join_deadline = 0;
+    bool retry = uplink_retry(u, associated, now_us, jitter_ms);
+    // Limit the delay when a single-hop gateway powers up much later.
+    if (retry && u->attempts > 1)
+        u->retry_at = now_us + 10000000LL + jitter_ms * 1000LL;
+    return retry;
+}
+
 // One decision per Apollo exposure, shared across every AV4T/AV4B fragment.
 bool uplink_admit(uplink_t *u, const uint8_t *wire) {
     if (!u->have_frame || memcmp(u->frame, wire + 2, 8)) {
@@ -48,10 +68,12 @@ bool uplink_admit(uplink_t *u, const uint8_t *wire) {
 }
 
 void uplink_query(uplink_t *u, uint32_t sent, int64_t now_us, uint8_t *query) {
-    // An older gateway never replies. Expire stale throttling after a path change.
+    // Lost feedback can indicate congestion. Keep sending independent frames
+    // and probes, but never jump back to full load on a silent path.
     if (u->baseline && now_us - u->last_reply > 6000000) {
         u->baseline = false;
-        u->share = 8;
+        if (u->share > 2)
+            u->share = 2;
         u->healthy = 0;
     }
     memcpy(query, "AGQ1", 4);

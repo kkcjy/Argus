@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Argus · ESP32-C6 ｜在 firmware/ 目录执行。默认编译并烧录，模式默认 debug。
+# Argus · ESP32-C6 ｜在 firmware/ 目录执行。默认先 clean 再编译并烧录，模式默认 debug。
 #
 # 用法（i-j 仅为总线号示例）：
 #   ./FLASH-C6.sh --help
-#   ./FLASH-C6.sh [--mode debug|gateway|relay|camera] [--busid i-j]
+#   ./FLASH-C6.sh [--mode debug|gateway|relay|camera] [--flight control|read-only|off] [--busid i-j] [--build-only]
 #
 # 模式：
 #   debug    等待 USB 发送 BOOT 0 后直接输出视频（默认，不组网）
@@ -13,6 +13,8 @@
 #
 # 参数：
 #   --mode <模式>   节点角色，默认 debug
+#   --flight       camera 和 relay 默认 control（双向），read-only 只收遥测，off 关闭飞控链路
+#   --build-only   仅编译，不查询或挂载 USB
 #   --busid i-j     Windows usbipd 的总线号，i-j 仅为示例；省略时使用唯一的 C6 设备
 #   --help, -h      打印本说明
 #
@@ -25,14 +27,16 @@ set -eo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root/ESR32-C6"
 USB_IDS='^303a:1001$'
-source "$root/USB-WSL.sh"
+source "$root/common/USB-WSL.sh"
 usage() {
     awk 'NR==1{next} /^set -eo pipefail/{exit} {print}' "$root/FLASH-C6.sh"
 }
-bus= mode=debug
+bus= mode=debug flight= build_only=0
 while (($#)); do
     case "$1" in
         --mode) mode=${2:?missing mode}; shift ;;
+        --flight) flight=${2:?missing flight mode}; shift ;;
+        --build-only) build_only=1 ;;
         --busid) bus=${2:?missing BUSID}; shift ;;
         --help|-h) usage; exit 0 ;;
         *) usage; exit 2 ;;
@@ -59,7 +63,31 @@ case "$mode" in
     debug|gateway|relay|camera) ;;
     *) usage; exit 2 ;;
 esac
-echo "C6 mode: $mode"
+case "$mode" in
+    camera|relay) flight=${flight:-control} ;;
+    gateway|debug) flight=${flight:-off} ;;
+esac
+if [[ $flight != off && $mode != camera && $mode != relay ]]; then
+    echo '只有 camera 和 relay 支持飞控链路。' >&2
+    exit 2
+fi
+case "$flight" in
+    control)
+        key="$root/.local/flight.key"
+        if [[ ! -f $key || ! -r $key || $(stat -c %s "$key") != 32 ]]; then
+            echo '需要与 Host 一致的 32 字节 firmware/.local/flight.key。请按 firmware/README.md 恢复或首次配对，或使用 --flight read-only。' >&2
+            exit 1
+        fi
+        args=(-B build-flight-tx -DFLIGHT_LINK=ON -DFLIGHT_CONTROL=ON) ;;
+    read-only) args=(-B build-flight-rx -DFLIGHT_LINK=ON -DFLIGHT_CONTROL=OFF) ;;
+    off) args=(-B build -DFLIGHT_LINK=OFF -DFLIGHT_CONTROL=OFF) ;;
+    *) usage; exit 2 ;;
+esac
+args+=(-DRM_MODE="$mode")
+echo "C6 mode: $mode, flight: $flight"
+if ((build_only)); then
+    exec bash ./build.sh "${args[@]}" clean build
+fi
 usb_prepare "$bus" || exit 1
 for i in {1..50}; do [[ -n $(ports) ]] && break; sleep .2; done
 mapfile -t found < <(ports)
@@ -72,4 +100,4 @@ if command -v fuser >/dev/null && holders=$(fuser "$port" 2>/dev/null); then
     exit 1
 fi
 echo "Using $port"
-exec bash ./build.sh -DRM_MODE="$mode" -p "$port" flash
+exec bash ./build.sh "${args[@]}" -p "$port" clean flash

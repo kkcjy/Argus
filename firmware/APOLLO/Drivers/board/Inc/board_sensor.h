@@ -1,14 +1,21 @@
 #ifndef BOARD_SENSOR_H
 #define BOARD_SENSOR_H
 
-/* 通过 FLASH-APOLLO.sh 或 CubeIDE 的预处理器定义显式选择型号。 */
+/* Argus 固定使用 VD55G1 视频，直接从 CubeIDE 构建时也使用同一配置。 */
 #define APOLLO_SENSOR_VL53L9 1
 #define APOLLO_SENSOR_VD55G1 2
 
 #ifndef APOLLO_SENSOR
-#error "Select APOLLO_SENSOR_VL53L9 or APOLLO_SENSOR_VD55G1"
-#elif APOLLO_SENSOR != APOLLO_SENSOR_VL53L9 && APOLLO_SENSOR != APOLLO_SENSOR_VD55G1
-#error "Unsupported APOLLO_SENSOR"
+#define APOLLO_SENSOR APOLLO_SENSOR_VD55G1
+#endif
+#ifndef APOLLO_VIDEO
+#define APOLLO_VIDEO 1
+#endif
+#ifndef APOLLO_H264
+#define APOLLO_H264 1
+#endif
+#if APOLLO_SENSOR != APOLLO_SENSOR_VD55G1 || APOLLO_VIDEO != 1 || APOLLO_H264 != 1
+#error "Argus requires VD55G1 H.264 video"
 #endif
 
 #define FEATURE_VL53L9 (APOLLO_SENSOR == APOLLO_SENSOR_VL53L9)

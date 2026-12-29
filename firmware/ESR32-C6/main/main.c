@@ -18,6 +18,11 @@
 #include "driver/gpio.h"
 #include "esp_random.h"
 
+#include "flight_link.h"
+#include "freertos/queue.h"
+#ifdef FC_RX
+void flight_start(const uint8_t id[10], struct sockaddr_in peer);
+#endif
 #define MAX_PKT 1200
 _Static_assert(sizeof(LAB_KEY) >= 9 && sizeof(LAB_KEY) <= 64, "LAB_KEY must be 8..63 bytes");
 static uint8_t pkt[MAX_PKT + 1];
@@ -37,15 +42,14 @@ static bool read_exact(uint8_t *p, size_t n) {
     return true;
 }
 
-static int from_usb(void) {
+static int from_usb(uint8_t *buffer) {
     uint8_t c, header[5];
     uint32_t crc;
     if (!read_exact(&c, 1) || c != 'R' || !read_exact(header, 5) || memcmp(header, "MU1", 3))
         return 0;
     unsigned n = header[3] | (header[4] << 8);
-    if (!n || n > MAX_PKT || !read_exact(pkt, n) || !read_exact((uint8_t *)&crc, 4) ||
-        crc != esp_rom_crc32_le(0, pkt, n)) {
-        drops++;
+    if (!n || n > MAX_PKT || !read_exact(buffer, n) || !read_exact((uint8_t *)&crc, 4) ||
+        crc != esp_rom_crc32_le(0, buffer, n)) {
         return 0;
     }
     return n;
@@ -116,6 +120,39 @@ static int video_fd;
 static struct sockaddr_in video_dest;
 static int64_t report_at;
 static uplink_t uplink;
+static bool video_ready;
+static int64_t spi_at;
+static unsigned spi_fault;
+static int32_t spi_code;
+static spi_sample_t sample;
+static unsigned spi_flags;
+static bool camera_usb;
+
+static uint32_t wire_crc(const uint8_t *data, size_t size) {
+    return esp_rom_crc32_le(0, data, size);
+}
+
+// Local USB only, at most once per heartbeat. Never wait for a USB reader.
+static void log_spi_fault(void) {
+    char line[112];
+    if (spi_flags & SPI_BAD_LENGTH)
+        snprintf(line, sizeof line, "SPI flags=1 bits=%u tail=NA received=NA calculated=NA\n", sample.bits);
+    else
+        snprintf(line, sizeof line, "SPI flags=%u bits=%u tail=%04x received=%08x calculated=%08x\n",
+                 spi_flags, sample.bits, sample.tail, (unsigned)sample.received, (unsigned)sample.calculated);
+    usb_serial_jtag_write_bytes(line, strlen(line), 0);
+}
+
+// Format 5 carries two little-endian snapshots after the stage and code.
+static void log_apollo_fault(const uint8_t *raw) {
+    uint32_t errors, sr0;
+    memcpy(&errors, raw + 22, sizeof errors);
+    memcpy(&sr0, raw + 26, sizeof sr0);
+    char line[96];
+    snprintf(line, sizeof line, "Apollo stage=%u code=%d DCMIPP=%08x CSI_SR0=%08x\n",
+             spi_fault, (int)spi_code, (unsigned)errors, (unsigned)sr0);
+    usb_serial_jtag_write_bytes(line, strlen(line), 0);
+}
 
 static void feedback(void) {
     uint8_t reply[REPLY_SIZE + 1];
@@ -137,14 +174,33 @@ static void report(bool gateway) {
         return;
     report_at = esp_timer_get_time() + 1000000;
     wifi_ap_record_t ap = {0};
+    if (camera_usb && spi_fault == 12 && esp_timer_get_time() - spi_at <= 2500000)
+        log_spi_fault();
     if (!gateway) {
         unsigned previous = uplink.share;
         feedback();
         // A missing UDP reply alone must not trigger a scan on an associated relay.
         bool associated = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
-        if (uplink_retry(&uplink, associated, esp_timer_get_time(), esp_random() % 1000))
+        bool ready = associated && esp_mesh_lite_get_level() >= 2;
+        int64_t now = esp_timer_get_time();
+        unsigned jitter = esp_random() % 1000;
+        bool retry;
+        if (!strcmp(RM_MODE, "camera")) {
+            esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+            esp_netif_ip_info_t ip;
+            bool known = associated && sta && esp_netif_get_ip_info(sta, &ip) == ESP_OK;
+            ready = ready && known && ip.ip.addr != 0 && esp_netif_is_netif_up(sta);
+            retry = camera_retry(&uplink, associated, ready, now, jitter);
+            // A scan alone can leave a leaf associated without a usable IP.
+            if (retry && known && ip.ip.addr == 0)
+                esp_wifi_disconnect();
+        } else {
+            retry = uplink_retry(&uplink, associated, now, jitter);
+        }
+        video_ready = ready;
+        if (retry)
             esp_mesh_lite_connect();
-        if (!associated || esp_mesh_lite_get_level() < 2)
+        if (!ready)
             return;
         uint8_t query[QUERY_SIZE];
         uplink_query(&uplink, attempted, esp_timer_get_time(), query);
@@ -162,8 +218,17 @@ static void report(bool gateway) {
                      ap.rssi, passed, drops);
     if (gateway)
         to_usb(msg, n);
-    else
-        sendto(video_fd, msg, n, 0, (struct sockaddr *)&video_dest, sizeof video_dest);
+    else {
+        sendto(video_fd, msg, n, MSG_DONTWAIT, (struct sockaddr *)&video_dest, sizeof video_dest);
+        // One diagnostic per heartbeat, never per video fragment.
+        unsigned stage = !spi_at || esp_timer_get_time() - spi_at > 2500000 ? 11 : spi_fault;
+        if (stage) {
+            n = snprintf(msg, sizeof msg, "DIAG %02x%02x%02x%02x%02x%02x %u %d",
+                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], stage,
+                         stage <= 10 ? (int)spi_code : stage == 12 ? (int)spi_flags : 0);
+            sendto(video_fd, msg, n, MSG_DONTWAIT, (struct sockaddr *)&video_dest, sizeof video_dest);
+        }
+    }
 }
 
 static bool send_video(const uint8_t *p, size_t n) {
@@ -172,6 +237,59 @@ static bool send_video(const uint8_t *p, size_t n) {
         return false;
     passed++;
     return true;
+}
+
+static QueueHandle_t requests;
+
+// Gateway learns each aircraft's Mesh return address from its telemetry so a
+// queued command can be sent immediately, without waiting for the next report.
+typedef struct {
+    uint8_t id[10];
+    struct sockaddr_in addr;
+    bool used;
+} flight_peer_t;
+static flight_peer_t peers[8];
+static unsigned next_peer;
+
+static bool peer_lookup(const uint8_t id[10], struct sockaddr_in *addr) {
+    for (unsigned i = 0; i < sizeof peers / sizeof peers[0]; i++) {
+        if (peers[i].used && !memcmp(peers[i].id, id, 10)) {
+            *addr = peers[i].addr;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void peer_learn(const uint8_t id[10], const struct sockaddr_in *addr) {
+    for (unsigned i = 0; i < sizeof peers / sizeof peers[0]; i++) {
+        if (peers[i].used && !memcmp(peers[i].id, id, 10)) {
+            peers[i].addr = *addr;
+            return;
+        }
+    }
+    flight_peer_t *peer = &peers[next_peer++ % (sizeof peers / sizeof peers[0])];
+    memcpy(peer->id, id, 10);
+    peer->addr = *addr;
+    peer->used = true;
+}
+
+static void commands(void *arg) {
+    static uint8_t input[MAX_PKT];
+    for (;;) {
+        if (from_usb(input)==sizeof(flight_request_t) && !memcmp(input,"AFC1",4))
+            xQueueOverwrite(requests,input);
+    }
+}
+
+// Use the identity actually dequeued. A higher-priority USB task can
+// overwrite the single slot between a peek and a receive.
+static void forward_command(void) {
+    flight_request_t request;
+    struct sockaddr_in peer;
+    if (xQueuePeek(requests, &request, 0) && peer_lookup(request.id, &peer) &&
+        xQueueReceive(requests, &request, 0) && peer_lookup(request.id, &peer))
+        sendto(video_fd, &request, sizeof request, MSG_DONTWAIT, (struct sockaddr *)&peer, sizeof peer);
 }
 
 static void bridge(bool gateway) {
@@ -184,23 +302,31 @@ static void bridge(bool gateway) {
         capture(true);
         return;
     }
+    requests = xQueueCreate(1,sizeof(flight_request_t));
+    ESP_ERROR_CHECK(requests && xTaskCreate(commands,"commands",3072,NULL,4,NULL)==pdPASS ? ESP_OK : ESP_FAIL);
     video_dest.sin_addr.s_addr = INADDR_ANY;
     ESP_ERROR_CHECK(bind(video_fd, (struct sockaddr *)&video_dest, sizeof video_dest) ? ESP_FAIL : ESP_OK);
-    struct timeval timeout = {.tv_usec = 250000};
+    struct timeval timeout = {.tv_usec = 10000};
     ESP_ERROR_CHECK(setsockopt(video_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) ? ESP_FAIL : ESP_OK);
     for (;;) {
         report(true);
+        forward_command();
         struct sockaddr_in from;
         socklen_t len = sizeof from;
         int n = recvfrom(video_fd, pkt, sizeof pkt, 0, (struct sockaddr *)&from, &len);
         if (n < 0)
             continue;
-        if (n == QUERY_SIZE && !memcmp(pkt, "AGQ1", 4)) {
+        if (n == sizeof(flight_report_t) && !memcmp(pkt,"AFT1",4)) {
+            uint8_t *id = pkt + sizeof(flight_status_t);
+            peer_learn(id,&from);
+            forward_command();
+            to_usb(pkt,n);
+        } else if (n == QUERY_SIZE && !memcmp(pkt, "AGQ1", 4)) {
             // Reply via the NAT mapping that carried the probe, not the AP MAC.
             uint8_t reply[REPLY_SIZE];
             gateway_feedback(pkt, reply);
             sendto(video_fd, reply, sizeof reply, MSG_DONTWAIT, (struct sockaddr *)&from, len);
-        } else if (n <= MAX_PKT && n >= 5 && !memcmp(pkt, "STAT ", 5)) {
+        } else if (n <= MAX_PKT && n >= 5 && (!memcmp(pkt, "STAT ", 5) || !memcmp(pkt, "DIAG ", 5))) {
             to_usb(pkt, n);
         } else if (n > 28 && n <= MAX_PKT && pkt[0] == 0x90 && (pkt[1] & 127) == 96 &&
                    !memcmp(pkt + 12, "RM\0\3", 4)) {
@@ -219,6 +345,9 @@ static void capture(bool live) {
     memcpy(state.mac, mac, sizeof mac);
     state.session = esp_random();
     uplink_init(&uplink, state.mac, state.session);
+#ifdef FC_RX
+    if (live) flight_start(uplink.id,video_dest);
+#endif
     state.rtp_seq[0] = esp_random();
     state.rtp_seq[1] = esp_random();
     spi_bus_config_t bus = {.mosi_io_num = 7,
@@ -249,10 +378,11 @@ static void capture(bool live) {
             continue;
         ESP_ERROR_CHECK(err);
         uint8_t *raw = t->rx_buffer;
-        uint32_t crc;
-        memcpy(&crc, raw + 14914, 4);
-        if (t->trans_len != 14920 * 8 || raw[14918] || raw[14919] ||
-            crc != esp_rom_crc32_le(0, raw, 14914)) {
+        spi_at = esp_timer_get_time();
+        spi_fault = 0;
+        spi_flags = video_check_spi(raw, t->trans_len, wire_crc, &sample);
+        if (spi_flags) {
+            spi_fault = 12;
             drops++;
         } else if (!live) {
             for (int off = 0; off < 14918;) {
@@ -263,7 +393,11 @@ static void capture(bool live) {
                 }
                 off += n;
             }
-        } else if (esp_mesh_lite_get_level() < 2 ||
+        } else if ((spi_fault = video_error(raw, &spi_code)) != 0) {
+            if (camera_usb)
+                log_apollo_fault(raw);
+            drops++;
+        } else if (!video_ready || esp_mesh_lite_get_level() < 2 ||
                    (uplink_admit(&uplink, raw) && !video_feed(&state, raw, send_video))) {
             drops++;
         }
@@ -274,12 +408,16 @@ static void capture(bool live) {
 void app_main(void) {
     bool gateway = !strcmp(RM_MODE, "gateway");
     bool debug = !strcmp(RM_MODE, "debug");
+    if (!strcmp(RM_MODE, "camera")) {
+        usb_serial_jtag_driver_config_t usb = {.rx_buffer_size = 256, .tx_buffer_size = 512};
+        camera_usb = usb_serial_jtag_driver_install(&usb) == ESP_OK;
+    }
     if (gateway || debug) {
         usb_serial_jtag_driver_config_t usb = {.rx_buffer_size = 16384, .tx_buffer_size = 24576};
         ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
     }
     if (debug) {
-        while (from_usb() != 5 || memcmp(pkt, "BOOT\0", 5))
+        while (from_usb(pkt) != 5 || memcmp(pkt, "BOOT\0", 5))
             continue;
         capture(false);
         return;

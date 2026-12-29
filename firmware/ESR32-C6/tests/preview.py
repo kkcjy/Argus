@@ -43,6 +43,7 @@ def run(tmp, keep):
         os.write(master, b"".join(envelope(p[:4] + b"\xff" * 4 + p[8:]) for p in data))
 
     shown = []
+    state = {"keep": keep}
     original = QMainWindow.show
 
     def show(window):
@@ -92,8 +93,11 @@ def run(tmp, keep):
             shown.append(arrow.x() + arrow.width() == viewport.width()
                          and arrow.y() == (viewport.height() - arrow.height()) // 2)
             pix = window.image.pixmap()
-            shown.append(window.image.size() == viewport.size()
+            shown.append(pix is not None and window.image.size() == viewport.size()
                          and pix.width() >= viewport.width() and pix.height() >= viewport.height())
+            state.update(camera=window.selector.currentData(), label=window.selector.currentText(),
+                         has_frame=window.latest is not None, edges=window.routes.edges,
+                         viewport=viewport.size(), image=window.image.size(), pixmap=pix.size() if pix is not None else None)
             arrow.click()
             shown.append(not window.routes.isVisible())
             if keep:
@@ -111,7 +115,12 @@ def run(tmp, keep):
         QMainWindow.show = original
         os.close(slave)
         os.close(master)
-    assert shown == [True] * 13, shown
+    checks = ("initial visibility", "source discovery", "tree layout", "host details",
+              "gateway details", "branch selection", "dismiss", "camera details",
+              "clear old frame", "selected stream and routes", "arrow position",
+              "image coverage", "collapse")
+    failed = [name for name, ok in zip(checks, shown) if not ok]
+    assert len(shown) == len(checks) and not failed, (failed, shown, state)
     assert not list(meshvision.DATA.glob(".preview-*"))
     if keep:
         dest, = meshvision.DATA.glob("*/preview")

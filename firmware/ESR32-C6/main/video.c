@@ -107,3 +107,23 @@ bool video_feed(video_t *s, const uint8_t *w, emit_fn emit) {
     }
     return true;
 }
+
+unsigned video_error(const uint8_t *w, int32_t *code) {
+    if (w[0] != 1 || w[1] != 5 || little(w + 10) != 14900 ||
+        w[14] != 0xff || !w[15] || w[15] > 10)
+        return 0;
+    *code = (int32_t)little(w + 18);
+    return w[15];
+}
+
+unsigned video_check_spi(const uint8_t *wire, unsigned bits,
+                         uint32_t (*crc32)(const uint8_t *, size_t), spi_sample_t *sample) {
+    *sample = (spi_sample_t){.bits = bits};
+    if (bits != 14920U * 8)
+        return SPI_BAD_LENGTH;
+    sample->tail = ((unsigned)wire[14918] << 8) | wire[14919];
+    sample->received = little(wire + 14914);
+    sample->calculated = crc32(wire, 14914);
+    return (sample->tail ? SPI_BAD_TAIL : 0) |
+           (sample->received != sample->calculated ? SPI_BAD_CRC : 0);
+}

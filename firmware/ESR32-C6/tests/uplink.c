@@ -29,6 +29,19 @@ int main(void) {
     assert(!uplink_retry(&a, false, 37000000, 0));
     assert(a.retry_at == 42000000);
 
+    // Camera before gateway, followed by Wi-Fi association without DHCP.
+    uplink_t camera = {0};
+    assert(!camera_retry(&camera, false, false, 0, 0));
+    for (int second = 5; second <= 105; second += 10)
+        assert(camera_retry(&camera, false, false, second * 1000000LL, 0));
+    assert(!camera_retry(&camera, true, false, 106000000, 0));
+    assert(!camera_retry(&camera, true, false, 125999999, 0));
+    assert(camera_retry(&camera, true, false, 126000000, 0));
+    assert(!camera_retry(&camera, true, true, 127000000, 0));
+    assert(!camera_retry(&camera, true, true, 500000000, 0));
+    assert(!camera_retry(&camera, false, false, 501000000, 0));
+    assert(camera_retry(&camera, false, false, 506000000, 0));
+
     sample(&a, 0, 0);
     assert(!uplink_feedback(&b, reply, 0));
     sample(&b, 0, 0);
@@ -62,12 +75,12 @@ int main(void) {
     assert(a.share == 5 && b.share == 1);
     assert(!uplink_feedback(&b, stale, 5000000));
     uplink_query(&a, 500, 11000000, query);
-    assert(!a.baseline && a.share == 8);
+    assert(!a.baseline && a.share == 2);
     // Expire the baseline, then cross the 32-bit source counter boundary.
     a.delivered = 0;
     sample(&a, UINT32_MAX - 49, 12000000);
     sample(&a, 50, 13000000);
-    assert(a.share == 4);
+    assert(a.share == 1);
     // Eviction resets gateway accounting; the next reply should establish a new baseline.
     for (unsigned i = 0; i < 70; ++i) {
         uplink_t other;
@@ -75,6 +88,6 @@ int main(void) {
         gateway_video(other.id, true);
     }
     sample(&a, 150, 14000000);
-    assert(a.share == 4 && a.delivered == 0);
+    assert(a.share == 1 && a.delivered == 0);
     puts("uplink tests passed");
 }

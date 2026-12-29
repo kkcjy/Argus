@@ -83,8 +83,8 @@ extern I2C_HandleTypeDef hi2c1;
 /* 行键访问器                                                                 */
 /* ------------------------------------------------------------------------- */
 
-#define _board_concat(b, a)  b##a
-#define _board_paste2(b, a)  _board_concat(b, a)
+#define _board_bus_concat(b, a)  b##a
+#define _board_paste2(b, a)  _board_bus_concat(b, a)
 
 #define board_bus_kind(k)        _board_paste2(BOARD_BUS_KIND_, k)
 #define board_bus_i2c_port(k)    _board_paste2(BOARD_BUS_I2C_PORT_, k)

@@ -41,6 +41,11 @@ import time
 import tty
 import zlib
 
+if __package__:
+    from . import flight as fc
+else:
+    import flight as fc
+
 DATA = Path(__file__).resolve().parent / "data"
 
 
@@ -129,17 +134,28 @@ class Port:
             raise
         self.decoder = Decoder()
 
-    def send(self, data):
+    def send(self, data, timeout=2):
+        deadline = time.monotonic() + timeout
         buf = envelope(data)
         while buf:
-            if not select.select([], [self.fd], [], 2)[1]:
+            if not select.select([], [self.fd], [], max(0, deadline-time.monotonic()))[1]:
                 raise TimeoutError("USB write stalled")
-            buf = buf[os.write(self.fd, buf) :]
+            try:
+                written = os.write(self.fd, buf)
+            except BlockingIOError:
+                written = 0
+            buf = buf[written:]
+            if buf and time.monotonic() >= deadline:
+                raise TimeoutError("USB write stalled")
 
     def read(self, timeout=0.1):
         if not select.select([self.fd], [], [], timeout)[0]:
             return b""
-        raw = os.read(self.fd, 65536)
+        try:
+            raw = os.read(self.fd, 65536)
+        except BlockingIOError:
+            # Readiness may change after select on a nonblocking USB tty.
+            return b""
         if not raw:
             raise ConnectionError("USB disconnected")
         return raw
@@ -197,21 +213,6 @@ def probe_gateway(path, timeout=2.5):
     except (OSError, termios.error):
         return False
     return False
-
-
-def detect_gateway():
-    candidates = serial_candidates()
-    if not candidates:
-        raise SystemExit("未找到 USB 串口设备；请检查网关 USB 连接，或用 --port 指定")
-    for path in candidates:
-        if probe_gateway(path):
-            print(f"已识别网关串口: {path}", file=sys.stderr)
-            return path
-    if len(candidates) == 1:
-        print(f"使用串口: {candidates[0]}", file=sys.stderr)
-        return candidates[0]
-    raise SystemExit("检测到多个串口但无法确认网关，请用 --port 指定：\n"
-                     + "\n".join(f"  {p}" for p in candidates))
 
 
 def detect_capture_port():
@@ -537,28 +538,71 @@ class Stream:
                 csv.writer(f).writerow([ts, first, last, sum(map(len, pair)), result])
 
 
-def gateway(port, deadline, counts, stop=None):
+def gateway(port, deadline, counts, stop=None, on_port=None):
     def active():
         return time.monotonic() < deadline and (stop is None or not stop.is_set())
 
+    # Auto-discovery runs in the receiver, never on the Qt thread. Keep the
+    # verified fd open and pin the gateway by AP MAC across USB renumbering.
+    identity = None
     while active():
-        try:
-            with Port(port) as dev:
-                try:
-                    while active():
-                        chunk = dev.read()
-                        ns = time.monotonic_ns()
-                        yield ns, dev.decoder.feed(chunk)
-                finally:
-                    counts["usb_errors"] += dev.decoder.errors
-        except (OSError, termios.error) as exc:
-            if not isinstance(exc, (ConnectionError, termios.error)) and exc.errno not in (
-                errno.ENOENT, errno.EIO, errno.ENODEV, errno.ENXIO
-            ):
-                raise
-            print(f"Gateway unavailable {exc}", flush=True)
-            counts["usb_retries"] += 1
-            time.sleep(0.5)
+        paths = [port] if port else serial_candidates()
+        if not paths and on_port:
+            on_port(False)
+        for path in paths:
+            if not active():
+                return
+            confirmed = bool(port)
+            try:
+                with Port(path) as dev:
+                    if on_port:
+                        on_port(path)
+                    probe_until = time.monotonic() + 2.5
+                    last_rx = time.monotonic()
+                    try:
+                        while active():
+                            chunk = dev.read()
+                            ns = time.monotonic_ns()
+                            packets = dev.decoder.feed(chunk)
+                            if chunk:
+                                last_rx = time.monotonic()
+                            elif confirmed and time.monotonic() - last_rx >= 6:
+                                raise ConnectionError("网关串口已静默 6 秒，重新连接")
+                            if not confirmed:
+                                packets = list(packets)
+                                mac = next((p.split()[1] for p in packets
+                                            if STATUS.fullmatch(p) and p.split()[2] == b"gateway"), None)
+                                if mac is None:
+                                    if time.monotonic() >= probe_until:
+                                        break
+                                    continue
+                                if identity is not None and identity != mac:
+                                    break
+                                identity = mac
+                                confirmed = True
+                                print(f"已识别网关串口: {path}", file=sys.stderr)
+                            yield ns, packets, dev
+                    finally:
+                        counts["usb_errors"] += dev.decoder.errors
+            except (OSError, termios.error) as exc:
+                if port and not isinstance(exc, (ConnectionError, termios.error)) and exc.errno not in (
+                    errno.ENOENT, errno.EIO, errno.ENODEV, errno.ENXIO, errno.EBUSY
+                ):
+                    raise
+                if confirmed:
+                    counts["usb_retries"] += 1
+                    print(f"Gateway unavailable {exc}", flush=True)
+            if on_port:
+                on_port(False)
+            if confirmed:
+                break  # Re-enumerate after a disconnect.
+        if active():
+            delay = min(.5, deadline - time.monotonic())
+            if delay > 0:
+                if stop is not None:
+                    stop.wait(delay)
+                else:
+                    time.sleep(delay)
 
 
 def reported_path(nodes, source, now):
@@ -605,23 +649,62 @@ def write_paths(dest):
                                  status, " -> ".join(chain)])
 
 
+DIAG = re.compile(rb"DIAG ([0-9a-f]{12}) ([1-9]|1[0-2]) (-?[0-9]{1,10})")
+STAGES = ("", "相机板初始化", "VD55G1 初始化", "采集管线启动", "传感器启动",
+          "采集超时或 CSI 错误", "SPI 发送", "相机通道选择", "DCMIPP 初始化",
+          "H.264 初始化", "H.264 编码", "未收到 SPI 数据", "SPI 长度或校验错误")
 STATUS = re.compile(rb"STAT [0-9a-f]{12} (gateway|relay|camera) [0-9]+ [0-9a-f]{12} -?[0-9]+ [0-9]+ [0-9]+")
 
 
-def receive(port, dest, seconds, *, stop=None, preview=None):
+def receive(port, dest, seconds, *, stop=None, preview=None, flight=None, on_port=None):
     """同一批网关数据用于全源存档和单路预览，停止后结算重排窗口中的帧。"""
     dest.mkdir(parents=True)
     streams = {}
     counts = Counter()
     start = time.monotonic()
     deadline = start + seconds
-    with (dest / "nodes.csv").open("x") as log, (dest / "incoming.rtp").open("xb") as raw:
+    flight = flight or fc.Link()
+    with (dest / "nodes.csv").open("x") as log, (dest / "incoming.rtp").open("xb") as raw, \
+            (dest / "diagnostics.csv").open("x") as diagnostics, \
+            (dest / "flight.csv").open("x") as records, (dest / "control.csv").open("x") as control:
+        faults = csv.writer(diagnostics)
+        faults.writerow(["host_ns", "mac", "stage", "code"])
+        events = csv.writer(control)
+        events.writerow(["host_ns", "stream", "tick_ms", "command", "usb_status"])
+        states = csv.writer(records)
+        states.writerow(fc.COLUMNS)
         writer = csv.writer(log)
         writer.writerow("host_ns mac mode level parent rssi passed drops".split())
-        for ns, packets in gateway(port, deadline, counts, stop):
+        for ns, packets, dev in gateway(port, deadline, counts, stop, on_port):
             if preview is not None:
                 packets = list(packets)
             for p in packets:
+                if p.startswith(b"AFT1"):
+                    row, cmd = flight.ingest(p, ns)
+                    if row:
+                        states.writerow(row.row())
+                        records.flush()
+                    else:
+                        counts["ignored_fc"] += 1
+                    if cmd:
+                        try:
+                            dev.send(cmd, timeout=.025)
+                            sent = "written"
+                        except OSError as exc:
+                            sent = "failed"
+                            counts["control_write_errors"] += 1
+                            flight.expire("USB 指令发送失败 · 请核实实机")
+                            print(f"控制发送失败 {exc}", file=sys.stderr)
+                        events.writerow([time.monotonic_ns(), row.stream, row.tick, fc.LABELS[cmd[12]], sent])
+                        control.flush()
+                    continue
+                if p.startswith(b"DIAG "):
+                    if DIAG.fullmatch(p):
+                        faults.writerow([ns, *p.decode().split()[1:]])
+                        diagnostics.flush()
+                        if preview is None:
+                            print(p.decode(), flush=True)
+                    continue
                 if p.startswith(b"STAT "):
                     if STATUS.fullmatch(p):
                         writer.writerow([ns, *p.decode().split()[1:]])
@@ -706,6 +789,59 @@ def export_videos(dest):
     return success
 
 
+class PreviewStatus:
+    """串口打开不代表已确认网关。心跳有效期与拓扑视图一致。"""
+    path = None
+    opened = None
+    gateway_seen = None
+    was_connected = False
+
+    def __init__(self):
+        self.packets = {}
+        self.cameras = {}
+        self.faults = {}
+
+    def on_port(self, path):
+        self.path = path
+        self.opened = time.monotonic() if path else False
+        self.gateway_seen = None
+        self.packets.clear()
+        self.cameras.clear()
+        self.faults.clear()
+
+    def diagnostic(self, raw):
+        match = DIAG.fullmatch(raw)
+        if match:
+            addr, stage, code = match.groups()
+            self.faults[addr.decode()] = time.monotonic(), int(stage), int(code)
+
+    def message(self, now, src, complete_at):
+        if self.opened is None:
+            return "正在连接串口", "正在打开 C6 网关串口…"
+        if self.opened is False:
+            if not self.was_connected:
+                return "等待网关", "未找到可用的 C6 网关，请检查 USB 连接，正在重试…"
+            return "串口断开", "请检查 C6 网关 USB 连接，正在重试…"
+        if now - self.packets.get(src, -math.inf) < 3:
+            if now - complete_at < 3:
+                return "等待解码", "已收到完整视频帧，等待 FFmpeg 输出画面"
+            return "等待完整帧", "已收到视频包，尚未拼出完整帧"
+        if self.gateway_seen is None:
+            if now - self.opened < 3:
+                return "等待网关心跳", "串口已打开，正在确认 C6 网关…"
+            return "未确认网关", "串口已打开，但未收到 C6 网关心跳，请检查串口和固件"
+        if now - self.gateway_seen >= 3:
+            return "网关心跳超时", "串口已打开，超过 3 秒未收到 C6 网关心跳"
+        seen = self.cameras.get(src) if src else max(self.cameras.copy().values(), default=None)
+        if seen is None or now - seen >= 3:
+            target = f"相机节点 {src}" if src else "相机节点"
+            return "等待相机节点", f"C6 网关在线，未收到{target}的近期心跳"
+        for addr, (at, stage, code) in self.faults.copy().items():
+            if (src is None or addr == src) and now - at < 3 and now - self.cameras.get(addr, -math.inf) < 3:
+                return STAGES[stage], f"机载节点 {addr} · 阶段 {stage} · 错误码 {code}"
+        return "无视频输入", "C6 网关和相机节点均在线，未收到视频包，请检查摄像头输入"
+
+
 def run_preview(argv):
     parser = argparse.ArgumentParser(
         prog="meshvision.py preview",
@@ -714,7 +850,7 @@ def run_preview(argv):
     parser.add_argument("--out", type=output_name, default="preview", help="保存子目录名，默认 preview")
     parser.add_argument("--mac", help="视频源 MAC（带不带冒号都行）；省略时用第一个视频源")
     args = parser.parse_args(argv)
-    port = args.port or detect_gateway()
+    port = args.port
     mac = args.mac.replace(":", "").replace("-", "").lower() if args.mac else None
     if mac is not None and not re.fullmatch(r"[0-9a-f]{12}", mac):
         parser.error("--mac 需要 12 位十六进制 MAC，例如 90da7215faad")
@@ -725,27 +861,48 @@ def run_preview(argv):
                                  QPainter, QPen, QPixmap)
         from PyQt5.QtWidgets import (QApplication, QFrame, QMainWindow, QLabel, QWidget,
                                      QVBoxLayout, QHBoxLayout, QPushButton, QScrollArea,
-                                     QShortcut, QComboBox)
+                                     QShortcut, QComboBox, QGridLayout, QMessageBox)
     except ImportError as exc:
         raise SystemExit(f"实时预览需要 PyQt5：{exc}")
 
+    flight = fc.Link()
     frames = queue.Queue(maxsize=2)
+    compressed = queue.Queue(maxsize=3)
+    last_complete = 0.0
     nodes = {}
     telemetry = {}
     sources = dict.fromkeys([mac] if mac else [])
-    errors = []
+    errors = {}
+    status = PreviewStatus()
 
     stop = threading.Event()
     pending = {}
     selection = (mac, 0)
     generation = 0
+    stream = None
 
     def preview(packets):
-        nonlocal selection, generation, decoder
+        nonlocal selection, generation, stream, last_complete
         for raw in packets:
+            if raw.startswith(b"AFT1"):
+                # A valid UART link can be checked even before Apollo supplies video.
+                addr = raw[fc.STATUS.size:fc.STATUS.size+6].hex()
+                if addr in flight.latest:
+                    sources.setdefault(addr)
+                    if selection[0] is None:
+                        selection = (addr, 0)
+                continue
+            if raw.startswith(b"DIAG "):
+                status.diagnostic(raw)
+                continue
             if raw.startswith(b"STAT "):
                 if STATUS.fullmatch(raw):
                     _, addr, mode, level, parent, rssi, passed, drops = raw.decode().split()
+                    if mode == "gateway":
+                        status.gateway_seen = time.monotonic()
+                        status.was_connected = True
+                    elif mode in ("camera", "relay"):
+                        status.cameras[addr] = time.monotonic()
                     telemetry[addr] = rssi, passed, drops
                     nodes[addr] = time.monotonic_ns(), mode, int(level), parent
                 continue
@@ -753,17 +910,17 @@ def run_preview(argv):
                 key, ts, side, index, packet = mesh_packet(raw)
             except ValueError:
                 continue
+            status.faults.pop(key[:12], None)
+            status.packets[key[:12]] = time.monotonic()
             sources.setdefault(key[:12])
             if selection[0] is None:
                 selection = (key[:12], 0)
             source, requested = selection
             if key[:12] != source:
                 continue
-            if requested != generation:
+            if requested != generation or key != stream:
                 pending.clear()
-                close_decoder(decoder)
-                generation = requested
-                decoder = start_decoder(generation)
+                generation, stream = requested, key
             pair = pending.setdefault((key, ts), ({}, {}))
             pair[side][index] = packet
             if len(pending) > 12:
@@ -777,38 +934,98 @@ def run_preview(argv):
                 continue
             if stop.is_set():
                 return
-            try:
-                decoder.stdin.write(top + bottom)
-                decoder.stdin.flush()
-            except BrokenPipeError:
-                return
+            # Never let a blocked ffmpeg pipe stall the USB reader and control replies.
+            last_complete = time.monotonic()
+            if compressed.full():
+                try:
+                    compressed.get_nowait()
+                except queue.Empty:
+                    pass
+            compressed.put_nowait((generation, stream, last_complete, top + bottom))
 
+    # A decoder may accept writes without emitting frames. Track output per
+    # process so a late frame from a retired process cannot reset the timer.
+    decoder_output = {}
+    decoder_lock = threading.Lock()
+
+    def feed_decoder():
+        nonlocal decoder
+        current = None
+        while not stop.is_set():
+            try:
+                token, key, received, data = compressed.get(timeout=.1)
+            except queue.Empty:
+                continue
+            if token != selection[1] or key != stream or time.monotonic()-received >= .5:
+                continue
+            try:
+                stalled = (decoder is not None and
+                           time.monotonic() - decoder_output.get(decoder, -math.inf) >= 3)
+                if current != (token, key) or decoder is None or decoder.poll() is not None or stalled:
+                    if decoder is not None:
+                        close_decoder(decoder)
+                        decoder = None
+                    decoder = start_decoder(token, key)
+                    current = token, key
+                if stop.is_set():
+                    return
+                # Bound the lifetime of a stalled decoder, including partial writes.
+                fd = decoder.stdin.fileno()
+                buf = memoryview(data)
+                while buf and not stop.is_set():
+                    remaining = received + .5 - time.monotonic()
+                    if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                        raise TimeoutError("解码器写入超时")
+                    buf = buf[os.write(fd, buf):]
+            except OSError as exc:
+                if not stop.is_set():
+                    errors["decoder"] = str(exc)
+                    print(f"视频解码失败 {exc}", file=sys.stderr)
+                if decoder is not None:
+                    close_decoder(decoder)
+                    decoder = None
+                stop.wait(.25)
+
+    def port_changed(path):
+        nonlocal selection, last_complete
+        if not path and status.path:
+            if flight.target or flight.launch_pending:
+                flight.expire("网关断开，控制已停止 · 请核实实机")
+            selection = (selection[0], selection[1] + 1)
+            pending.clear()
+            last_complete = 0.0
+        status.on_port(path)
 
     def record():
         try:
-            receive(port, staging, float("inf"), stop=stop, preview=preview)
+            receive(port, staging, float("inf"), stop=stop, preview=preview, flight=flight,
+                    on_port=port_changed)
         except Exception as exc:
-            errors.append(exc)
+            errors["record"] = exc
             print(f"预览采集中断：{exc}", file=sys.stderr)
 
-    def decode(pipe, token):
+    def decode(proc, token, key):
         while True:
-            data = pipe.read(804*704)
-            if len(data) != 804*704:
-                if not stop.is_set() and token == selection[1]:
-                    errors.append(RuntimeError("decoder stopped"))
-                return
+            data = proc.stdout.read(804*704)
+            with decoder_lock:
+                if proc not in decoder_output:
+                    return
+                if len(data) != 804*704:
+                    if not stop.is_set() and token == selection[1] and key == stream:
+                        errors["decoder"] = "视频解码器已停止"
+                    return
+                decoder_output[proc] = time.monotonic()
             if frames.full():
                 try:
                     frames.get_nowait()
                 except queue.Empty:
                     pass
-            frames.put((token, QImage(data, 804, 704, 804, QImage.Format_Grayscale8).copy()))
+            frames.put((token, key, QImage(data, 804, 704, 804, QImage.Format_Grayscale8).copy()))
 
     empty_state = (
         '<div align="center">'
-        '<p style="margin:0;font-size:16px;color:#f7f3ff;">等待网关视频…</p>'
-        '<p style="margin:6px 0 0 0;font-size:12px;color:#ccc6e1;">正在连接网关串口</p>'
+        '<p style="margin:0;font-size:16px;color:#f7f3ff;">{title}</p>'
+        '<p style="margin:6px 0 0 0;font-size:12px;color:#ccc6e1;">{detail}</p>'
         '</div>'
     )
 
@@ -889,7 +1106,7 @@ def run_preview(argv):
             if addr == "unknown":
                 return
             index = self.selector.findData(addr)
-            if index >= 0:
+            if index >= 0 and self.selector.isEnabled() and not flight.target:
                 self.selector.setCurrentIndex(index)
             self.inspect(addr)
 
@@ -1052,7 +1269,7 @@ def run_preview(argv):
             brand = QLabel("ARGUS")
             brand.setObjectName("brand")
             header.addWidget(brand)
-            self.camera = QLabel("VD55G1   ·   804 × 704")
+            self.camera = QLabel("VD55G1 · H.264")
             self.camera.setObjectName("camera")
             self.camera.setVisible(self.width() >= 780)
             header.addStretch()
@@ -1120,12 +1337,118 @@ def run_preview(argv):
             viewport.installEventFilter(self)
             viewport.setObjectName("stageViewport")
             viewport.setAttribute(Qt.WA_StyledBackground, True)
-            self.image = QLabel(empty_state)
+            self.image = QLabel(empty_state.format(title="正在连接串口", detail="正在打开 C6 网关串口…"))
             self.image.setObjectName("image")
             self.image.setAlignment(Qt.AlignCenter)
             self.area.setWidget(self.image)
             stage.addWidget(self.area, 1)
             stage.addWidget(panel)
+            self.video_key = None
+            self.pilot = QFrame()
+            self.pilot.setFixedWidth(316)
+            self.pilot.setObjectName("sidebar")
+            deck = QVBoxLayout(self.pilot)
+            deck.setContentsMargins(14, 12, 14, 12)
+            deck.setSpacing(9)
+            self.last_link_state = None
+            self.aircraft = QLabel()
+            self.aircraft.setStyleSheet("font-size:15px;font-weight:bold;")
+            deck.addWidget(self.aircraft)
+            self.health = QLabel()
+            self.health.setStyleSheet("font-size:14px;color:#526958;")
+            deck.addWidget(self.health)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            content = QWidget()
+            content.setObjectName("root")
+            scroll.setWidget(content)
+            deck.addWidget(scroll, 1)
+            body = QVBoxLayout(content)
+            body.setContentsMargins(0,0,0,0)
+            body.setSpacing(9)
+            self.instruments = QLabel()
+            self.instruments.setTextFormat(Qt.RichText)
+            self.instruments.setStyleSheet("background:#f1eee5;padding:10px;border-radius:10px;font-size:15px;")
+            body.addWidget(self.instruments)
+            self.reply = QLabel()
+            self.reply.setWordWrap(True)
+            self.reply.setStyleSheet("font-size:14px;color:#804526;")
+            deck.addWidget(self.reply)
+            self.actions = {}
+            def action(op):
+                b = QPushButton(fc.LABELS[op])
+                b.setObjectName(f"flight{op}")
+                b.setFocusPolicy(Qt.NoFocus)
+                b.setEnabled(False)
+                b.clicked.connect(lambda _, action=op: self.command(action))
+                b.setStyleSheet("""
+                    QPushButton {background:#e6ebdf;padding:0 2px;min-height:40px;font-size:15px;border-radius:8px;}
+                    QPushButton:hover {background:#cedfc8;}
+                    QPushButton#flight2:enabled {background:#426950;color:white;font-weight:bold;min-height:44px;}
+                    QPushButton#flight13:enabled {background:#aa4035;color:white;font-weight:bold;}
+                    QPushButton:disabled {background:#eeeae4;color:#948f86;}
+                """)
+                self.actions[op] = b
+                return b
+            def section(text):
+                label = QLabel(text)
+                label.setStyleSheet("color:#526958;font-size:12px;font-weight:bold;padding:1px 2px 0;")
+                return label
+            primary = QHBoxLayout()
+            primary.setSpacing(6)
+            primary.addWidget(action(fc.TAKEOFF))
+            primary.addWidget(action(fc.LAND))
+            deck.addLayout(primary)
+            self.movement = QWidget()
+            move = QVBoxLayout(self.movement)
+            move.setContentsMargins(0, 0, 0, 0)
+            move.setSpacing(10)
+            self.dpad = QWidget()
+            grid = QGridLayout(self.dpad)
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(6)
+            grid.setVerticalSpacing(6)
+            for column in range(3):
+                grid.setColumnStretch(column, 1)
+            for op, row, column in (
+                (fc.XP, 0, 1),
+                (fc.YP, 1, 0), (fc.YM, 1, 2),
+                (fc.XM, 2, 1),
+            ):
+                grid.addWidget(action(op), row, column)
+            hub = QLabel("10 cm")
+            hub.setAlignment(Qt.AlignCenter)
+            hub.setStyleSheet("color:#8a877e;font-size:12px;")
+            grid.addWidget(hub, 1, 1)
+            move.addWidget(self.dpad)
+            def pair(first, second, title):
+                group = QWidget()
+                column = QVBoxLayout(group)
+                column.setContentsMargins(0, 0, 0, 0)
+                column.setSpacing(4)
+                column.addWidget(section(title))
+                row = QHBoxLayout()
+                row.setSpacing(6)
+                row.addWidget(action(first))
+                row.addWidget(action(second))
+                column.addLayout(row)
+                move.addWidget(group)
+            pair(fc.UP, fc.DOWN, "高度  ·  每步 10 cm")
+            pair(fc.LEFT, fc.RIGHT, "偏航  ·  每步 10°")
+            body.addWidget(self.movement)
+            hint = QLabel("估计坐标系  ·  机头方向为前")
+            hint.setAlignment(Qt.AlignCenter)
+            hint.setObjectName("camera")
+            self.step_hint = hint
+            body.addWidget(hint)
+            body.addStretch()
+            deck.addWidget(action(fc.STOP))
+            warning = QLabel("紧急停机将直接切断动力")
+            warning.setAlignment(Qt.AlignCenter)
+            warning.setObjectName("camera")
+            deck.addWidget(warning)
+            self.pilot.hide()
+            stage.addWidget(self.pilot)
             controls_bar = QWidget()
             controls_bar.setObjectName("bar")
             controls = QHBoxLayout(controls_bar)
@@ -1171,6 +1494,8 @@ def run_preview(argv):
 
             self.topology.toggled.connect(toggle_panel)
             toggle_panel(False)
+            self.pilot_button = button(controls, "飞控", "查看选中机位的状态并控制", self.toggle_pilot, "pilot")
+            self.pilot_button.setCheckable(True)
             self.pause = tool(controls, "pause", "暂停显示，后台继续接收（空格）", self.toggle)
             controls.addWidget(self.camera)
             controls.addStretch()
@@ -1203,11 +1528,133 @@ def run_preview(argv):
             self.timer.timeout.connect(self.update_video)
             self.timer.start(25)
 
+        def toggle_pilot(self, enabled):
+            self.pilot.setVisible(enabled)
+            self.refresh_pilot()
+
+        def video_ready(self, row):
+            return (row and row.fresh() and self.video_key == stream == row.stream and
+                    not self.paused and self.frame is not None and
+                    time.monotonic()-min(self.last, last_complete) < .5)
+
+        def command(self, op):
+            addr = selection[0]
+            row = flight.latest.get(addr)
+            if not row or not row.fresh():
+                return
+            if op == fc.TAKEOFF:
+                if flight.target or not self.video_ready(row) or fc.takeoff_block(row):
+                    return
+                answer = QMessageBox.question(self, "确认起飞",
+                    f"{self.selector.currentText()}  ·  {row.stream}\n确认目标、场地和独立接管手段。"
+                    "\n将解锁并起飞至 0.40 m，是否继续？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if answer != QMessageBox.Yes:
+                    return
+                latest = flight.latest.get(selection[0])
+                accepted = (latest and latest.identity == row.identity and self.video_ready(latest)
+                            and flight.launch(latest))
+            else:
+                if op not in (fc.LAND, fc.STOP) and not self.video_ready(row):
+                    return
+                accepted = flight.request(row, op)
+            if not accepted:
+                self.show_toast("控制未就绪，请核对链路和目标", error=True)
+            self.refresh_pilot()
+
+        def refresh_pilot(self):
+            addr = selection[0]
+            row = flight.latest.get(addr)
+            now = time.monotonic()
+            if flight.target and (not row or not row.fresh() or row.identity != flight.target):
+                flight.expire("遥测中断或目标改变 · 停止续约，请核实实机")
+            bound = flight.target is not None
+            self.selector.setEnabled(not bound)
+            self.pilot_button.setEnabled(not bound)
+            self.pause.setEnabled(not bound)
+            if not self.pilot.isVisible():
+                flight.permit_until = 0
+                return
+            ready = self.video_ready(row)
+            flight.permit_until = min(now + .15, self.last + .5, last_complete + .5) if ready else 0
+            self.aircraft.setText(f"{self.selector.currentText()}   {(addr or '—').upper()}")
+            fresh = row and row.fresh()
+            video = ("视频暂停" if self.paused else "等待视频" if now-min(self.last, last_complete) >= .5 else
+                     "会话不匹配" if fresh and self.video_key != row.stream else "视频正常")
+            radio = f"遥测 {(time.monotonic_ns()-row.ns)//1000000} ms" if fresh else "遥测超时" if row else "等待遥测"
+            self.health.setText(f"{video}   /   {radio}")
+            link_state = (addr, video, bool(fresh), flight.message)
+            if link_state != self.last_link_state:
+                self.last_link_state = link_state
+                print(f"[{time.monotonic_ns()}] {addr or '—'} {video} · {radio} {flight.message}", flush=True)
+            flags = row.flags if fresh else 0
+            battery = f"{row.mv/1000:.2f} V" if fresh and row.mv else "—"
+            height = f"{row.motion[0]/100:.2f} m" if flags & fc.VALID else "—"
+            values = (f'<table width="100%"><tr><td>电压</td><td>高度</td></tr>'
+                      f'<tr style="font-size:22px;font-weight:bold"><td>{battery}</td><td>{height}</td></tr></table>')
+            if flags & fc.VALID:
+                _, x, y, z, yaw, _, pitch, roll = row.motion
+                r, p, h = (math.degrees(v/10000) for v in (roll, pitch, yaw))
+                values += (f"横滚 {r:.1f}°　俯仰 {p:.1f}°<br>航向 {h:.1f}°"
+                           f"<br>速度 {x} / {y} / {z} cm/s")
+            if self.instruments.text() != values:
+                self.instruments.setText(values)
+            active = bound and flight.confirmed and fresh
+            climb = bool(active and not flags & fc.LANDING and flight.climbing(now))
+            stepping = bool(active and not climb and not flags & fc.LANDING and flight.stepping(now))
+            moving = bool(active and (flags & fc.FLYING or climb)
+                          and not flags & fc.LANDING and not flight.ending)
+            self.movement.setVisible(moving)
+            self.step_hint.setVisible(moving)
+            if bound:
+                status = ("降落中" if flags & fc.LANDING else "起飞中" if climb
+                          else "移动中" if stepping and flags & fc.FLYING
+                          else "飞行中" if flags & fc.FLYING
+                          else "已解锁" if flags & fc.ARMED else "起飞准备")
+                if not ready:
+                    reason = "视频中断 · 停止续约，请核实实机"
+                elif climb:
+                    reason = f"爬升至 0.40 m · 约 {max(0, flight.busy_until-now):.1f} s 后可移动"
+                elif stepping and flags & fc.FLYING:
+                    reason = f"步进执行中 · 约 {max(0, flight.move_until-now):.1f} s"
+                else:
+                    reason = flight.message
+                self.reply.setText(f"{status}  ·  {reason}")
+            else:
+                reason = fc.takeoff_block(row)
+                if not row and flight.invalid:
+                    reason = "遥测校验失败，请检查密钥"
+                elif not row and not flight.key:
+                    reason = "无控制密钥，等待只读遥测"
+                self.reply.setText(reason or flight.message or ("起飞条件已满足" if ready else "等待同机位实时视频"))
+            for op, btn in self.actions.items():
+                if op == fc.TAKEOFF:
+                    enabled = not bound and ready and not fc.takeoff_block(row)
+                elif op == fc.STOP:
+                    enabled = active
+                elif op == fc.LAND:
+                    enabled = active and not flags & fc.LANDING and not flight.ending
+                else:
+                    enabled = (moving and ready and flags & fc.ARMED
+                               and not climb and not stepping
+                               and not (flight.pending or flight.sent))
+                btn.setEnabled(bool(enabled))
+
+        def closeEvent(self, event):
+            if flight.target:
+                self.show_toast("请先降落并确认上锁", error=True)
+                event.ignore()
+            else:
+                event.accept()
+
         def save_session(self):
-            self.keep = True
+            if not flight.target:
+                self.keep = True
             self.close()
 
         def toggle(self):
+            if flight.target:
+                return
             self.paused = not self.paused
             self.pause.setIcon(glyph("play" if self.paused else "pause"))
             self.pause.setAccessibleName("继续" if self.paused else "暂停")
@@ -1265,7 +1712,7 @@ def run_preview(argv):
             pix = QPixmap.fromImage(self.frame)
             if self.scale is None:
                 # Let the centered label clip overflow without creating scroll bars.
-                mode = Qt.KeepAspectRatioByExpanding if self.topology.isChecked() else Qt.KeepAspectRatio
+                mode = Qt.KeepAspectRatioByExpanding if self.topology.isChecked() and not self.pilot.isVisible() else Qt.KeepAspectRatio
                 pix = pix.scaled(size, mode, Qt.SmoothTransformation)
                 self.image.resize(size)
             else:
@@ -1307,18 +1754,27 @@ def run_preview(argv):
 
         def select_source(self, addr):
             nonlocal selection
-            if not addr or addr == selection[0]:
+            if flight.target or not addr or addr == selection[0]:
                 return
+            flight.message = ""
+            self.video_key = None
             selection = (addr, selection[1] + 1)
             self.frame = self.latest = None
             self.image.setText("等待新机位画面…")
             self.image.adjustSize()
             self.start = time.monotonic()
             self.last = self.count = self.fps = self.next_refresh = 0
+            self.refresh_pilot()
             if self.paused:
                 self.toggle()
 
         def inspect_node(self, addr):
+            if self.pilot.isVisible() and addr in sources:
+                if flight.target and addr != selection[0]:
+                    self.show_toast("正在控制当前机位，无法切换", error=True)
+                    return
+                if self.width() < 1000:
+                    self.topology.setChecked(False)
             self.inspected = addr
             self.details.setVisible(addr is not None)
             self.focused_node = None
@@ -1328,7 +1784,7 @@ def run_preview(argv):
             addr = self.inspected
             self.node_title.setText(f"<b>{self.routes.buttons[addr].text()}</b>")
             if addr == "host":
-                self.node_info.setText(f"USB   {port}\nVideo sources   {self.selector.count()}")
+                self.node_info.setText(f"USB   {status.path or port or '搜索中'}\nVideo sources   {self.selector.count()}")
                 return
             lines = [f"MAC   {addr.upper()}"]
             if addr in snapshot:
@@ -1346,6 +1802,8 @@ def run_preview(argv):
                 lines.append(f"Heartbeat   {age:.1f}s ago" + ("   ·   stale" if age > 3 else ""))
             else:
                 lines.append("Waiting for heartbeat")
+            if addr in flight.latest and not self.pilot.isVisible():
+                lines.append(flight.latest[addr].summary())
             self.node_info.setText("\n".join(lines))
 
         def refresh_routes(self):
@@ -1377,9 +1835,11 @@ def run_preview(argv):
         def update_video(self):
             now = time.monotonic()
             try:
-                token, frame = frames.get_nowait()
-                if token != selection[1]:
+                token, key, frame = frames.get_nowait()
+                if token != selection[1] or key != stream:
                     return
+                self.video_key = key
+                errors.pop("decoder", None)
                 self.latest = frame
                 self.last = now
                 self.count += 1
@@ -1388,6 +1848,7 @@ def run_preview(argv):
                     self.draw()
             except queue.Empty:
                 pass
+            self.refresh_pilot()
             if now-self.start >= 1.5:
                 self.fps = self.count/(now-self.start)
                 self.start, self.count = now, 0
@@ -1401,12 +1862,24 @@ def run_preview(argv):
             chain, state = reported_path(nodes, src, time.monotonic_ns())
             route = f"{len(chain)-1} 跳" if state == "ok" else "待确认"
             rssi = telemetry[src][0] if state == "ok" else "—"
+            detail = ""
             if self.paused:
                 state, label = "paused", "暂停"
-            elif now - self.last < 1:
+            elif now - min(self.last, last_complete) < .5:
                 state, label = "streaming", "实时"
             else:
-                state, label = "idle", "等待视频"
+                state = "idle"
+                complete_at = last_complete if generation == selection[1] else -math.inf
+                label, detail = status.message(now, src, complete_at)
+                if "record" in errors:
+                    label, detail = "采集中断", "请查看终端中的错误信息"
+                if self.frame is None or now - self.last >= 3 or status.opened is False:
+                    self.frame = self.latest = None
+                    message = empty_state.format(title=label, detail=detail)
+                    if self.image.text() != message:
+                        self.image.setText(message)
+                        self.image.adjustSize()
+            self.link.setToolTip(detail)
             if self.link.property("state") != state:
                 self.link.setProperty("state", state)
                 self.link.style().unpolish(self.link)
@@ -1420,19 +1893,25 @@ def run_preview(argv):
             rate = f"{self.fps:.1f}" if self.fps or not self.count else "—"
             self.info.setText("连接异常" if has_error else
                               f"{route}  ·  {rssi} dBm  ·  {rate} fps")
-            self.info.setToolTip(str(errors[0]) if has_error else
+            self.info.setToolTip(str(errors.get("record") or errors.get("decoder")) if has_error else
                                  f"视频源   {src or '—'}\n父节点   {parent}\n网络层级   {level or '—'}")
 
+    # 预览仅用 QWidget 二维绘图，避免 XCB 初始化 OpenGL 时加载与 Conda 冲突的 Mesa 依赖。
+    os.environ.setdefault("QT_XCB_GL_INTEGRATION", "none")
     app = QApplication([])
-    def start_decoder(token):
+    def start_decoder(token, key):
         proc = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-probesize", "32",
             "-analyzeduration", "0", "-threads", "1", "-f", "h264", "-i", "pipe:0",
             "-pix_fmt", "gray", "-vsync", "0", "-f", "rawvideo", "pipe:1"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        threading.Thread(target=decode, args=(proc.stdout, token), daemon=True).start()
+        os.set_blocking(proc.stdin.fileno(), False)
+        decoder_output[proc] = time.monotonic()
+        threading.Thread(target=decode, args=(proc, token, key), daemon=True).start()
         return proc
 
     def close_decoder(proc):
+        with decoder_lock:
+            decoder_output.pop(proc, None)
         proc.kill()
         proc.wait()
         try:
@@ -1440,24 +1919,31 @@ def run_preview(argv):
         except BrokenPipeError:
             pass
 
-    decoder = start_decoder(generation)
+    decoder = None
     viewer = Viewer()
+    feeder = threading.Thread(target=feed_decoder)
     worker = None
     try:
         DATA.mkdir(mode=0o700, exist_ok=True)
         # 临时目录与归档放在同一文件系统，保存时只需重命名。
         temp = Path(tempfile.mkdtemp(prefix=".preview-", dir=DATA))
         staging = temp / "preview"
+        feeder.start()
         worker = threading.Thread(target=record)
         worker.start()
         viewer.show()
         code = app.exec_()
     finally:
         stop.set()
-        decoder.kill()
+        proc = decoder
+        if proc is not None:
+            proc.kill()
+        if feeder.ident is not None:
+            feeder.join()
         if worker and worker.ident is not None:
             worker.join()
-        close_decoder(decoder)
+        if decoder is not None:
+            close_decoder(decoder)
     if viewer.keep:
         try:
             dest = output(args.out)

@@ -14,13 +14,15 @@ typedef struct {
     unsigned share, healthy, credit;
     bool baseline, keep, have_frame;
     uint8_t frame[8]; // Apollo sequence and capture time, identical across both halves.
-    int64_t retry_at, last_reply;
+    int64_t retry_at, last_reply, join_deadline;
     unsigned attempts;
 } uplink_t;
 
 void uplink_init(uplink_t *u, const uint8_t mac[6], uint32_t session);
 // Poll on the status timer, including SPI timeouts. True requests one scan.
 bool uplink_retry(uplink_t *u, bool associated, int64_t now_us, unsigned jitter_ms);
+// Camera only: association may precede both DHCP and Mesh level assignment.
+bool camera_retry(uplink_t *u, bool associated, bool ready, int64_t now_us, unsigned jitter_ms);
 // Call only after SPI length and CRC validation. False skips this exposure.
 bool uplink_admit(uplink_t *u, const uint8_t *wire);
 void uplink_query(uplink_t *u, uint32_t sent, int64_t now_us, uint8_t *query);

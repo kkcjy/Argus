@@ -22,8 +22,7 @@ static H264EncIn input;
 static uint32_t header_size;
 
 /* ST's weak linear allocator normally uses cacheable malloc. VENC and CPU
- * share this arena instead. All allocations live until reset, no per-frame
- * allocation or reinitialisation. */
+ * share this arena instead. The pool is reused only after the encoder instance is released. */
 i32 EWLMallocLinear(const void *instance, u32 size, EWLLinearMem_t *mem)
 {
     if (!instance || !mem || !size || size > sizeof(shared.pool) - used) return EWL_ERROR;
@@ -40,18 +39,11 @@ void EWLFreeLinear(const void *instance, EWLLinearMem_t *mem)
     if (mem) memset(mem, 0, sizeof(*mem));
 }
 
-int apollo_h264_init(void)
+static int configure_memory(void)
 {
     /* Apollo runs privileged with no application MPU regions. Do not
      * overwrite an active MPU policy if a different loader supplied one. */
     if (MPU->CTRL & MPU_CTRL_ENABLE_Msk) return -1;
-    const uint32_t base = (uint32_t)&shared;
-    SCB_CleanInvalidateDCache_by_Addr((void *)&shared, sizeof(shared));
-    ARM_MPU_SetMemAttr(0, ARM_MPU_ATTR(ARM_MPU_ATTR_NON_CACHEABLE, ARM_MPU_ATTR_NON_CACHEABLE));
-    ARM_MPU_SetRegion(0, ARM_MPU_RBAR(base, ARM_MPU_SH_NON, 0, 0, 1),
-                      ARM_MPU_RLAR(base + sizeof(shared) - 1U, 0));
-    ARM_MPU_Enable(MPU_CTRL_PRIVDEFENA_Msk);
-
     RIMC_MasterConfig_t master = {.MasterCID = RIF_CID_1,
                                    .SecPriv = RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV};
     HAL_RIF_RIMC_ConfigMasterAttributes(RIF_MASTER_INDEX_VENC, &master);
@@ -60,7 +52,32 @@ int apollo_h264_init(void)
     __HAL_RCC_SYSCFG_CLK_ENABLE();
     HAL_SYSCFG_EnableVENCRAMReserved();
     if (LL_VENC_IS_VENCRAM_SYSTEM_ACCESSIBLE()) return -2;
+    const uint32_t base = (uint32_t)&shared;
+    SCB_CleanInvalidateDCache_by_Addr((void *)&shared, sizeof(shared));
+    ARM_MPU_SetMemAttr(0, ARM_MPU_ATTR(ARM_MPU_ATTR_NON_CACHEABLE, ARM_MPU_ATTR_NON_CACHEABLE));
+    ARM_MPU_SetRegion(0, ARM_MPU_RBAR(base, ARM_MPU_SH_NON, 0, 0, 1),
+                      ARM_MPU_RLAR(base + sizeof(shared) - 1U, 0));
+    ARM_MPU_Enable(MPU_CTRL_PRIVDEFENA_Msk);
+
     memset(shared.neutral, 128, sizeof(shared.neutral));
+    return 0;
+}
+
+int apollo_h264_init(void)
+{
+    static int configured;
+    if (!configured) {
+        int rc = configure_memory();
+        if (rc) return rc;
+        configured = 1;
+    }
+    if (encoder) {
+        if (H264EncRelease(encoder) != H264ENC_OK) return -10;
+        encoder = NULL;
+        LL_VENC_DeInit();
+    }
+    used = 0;
+    input = (H264EncIn){0};
     LL_VENC_Init();
     H264EncConfig config = {
         .streamType = H264ENC_BYTE_STREAM,

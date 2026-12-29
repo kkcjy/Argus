@@ -1,4 +1,4 @@
-# Argus · Shared by FLASH-C6.sh and FLASH-APOLLO.sh. Requires usbipd-win 5.x for WSL.
+# Argus · Shared by FLASH-C6.sh, FLASH-APOLLO.sh and FLASH-CF.sh. Requires usbipd-win 5.x for WSL.
 usb_devices() {
     local dev
     for dev in /sys/bus/usb/devices/*; do
@@ -10,8 +10,10 @@ usb_devices() {
 }
 
 usb_windows() {
+    local state
     command -v usbipd.exe >/dev/null || { echo '未找到 usbipd.exe，请检查 usbipd-win 和 WSL PATH。' >&2; return 1; }
-    usbipd.exe state | python3 -c '
+    state=$(usbipd.exe state) || { echo '无法查询 Windows USB 设备，请检查 usbipd-win 和 WSL 互操作。' >&2; return 1; }
+    python3 -c '
 import json,re,sys
 for dev in json.load(sys.stdin)["Devices"]:
     bus=dev.get("BusId")
@@ -21,7 +23,7 @@ for dev in json.load(sys.stdin)["Devices"]:
     if re.fullmatch(sys.argv[1],vidpid):
         state="Attached" if dev.get("ClientIPAddress") else "Shared" if dev.get("PersistedGuid") else "Unshared"
         print(bus,state,vidpid,dev.get("Description",""))
-' "$USB_IDS"
+' "$USB_IDS" <<<"$state"
 }
 
 usb_list() {

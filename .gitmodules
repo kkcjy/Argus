@@ -1,0 +1,4 @@
+[submodule "firmware/crazyflie-firmware-argus"]
+	path = firmware/crazyflie-firmware-argus
+	url = git@github.com:kkcjy/crazyflie-firmware-argus.git
+	branch = argus

@@ -1,26 +1,19 @@
 #!/usr/bin/env bash
-# Argus · Apollo STM32N6 ｜在 firmware/ 目录执行。指定传感器后，默认编译、签名、擦写并校验。
+# Argus · Apollo STM32N6 ｜VD55G1 视频固件，默认编译、签名、擦写并校验。
 #
 # 设备查询
 #   ./FLASH-APOLLO.sh --list-ports           查询 ST-Link，i-j 仅为示例
 #   ./FLASH-APOLLO.sh --help                 查看本说明
 #
 # 编译（不接管 USB，不写板）
-#   ./FLASH-APOLLO.sh VD55G1 --video --h264 --build-only   只生成 ELF
+#   ./FLASH-APOLLO.sh --build-only   只生成 ELF
 #
 # 烧录（默认编译、签名，同时更新 Appli 和 FSBL，先写 Appli）
-#   ./FLASH-APOLLO.sh VD55G1 --video --h264 --busid i-j   804×704 AV4，当前 C6 联调模式
-#   ./FLASH-APOLLO.sh VD55G1 --video          130×114 灰度视频
-#   ./FLASH-APOLLO.sh VD55G1 --image          804×704 灰度图片
-#   ./FLASH-APOLLO.sh VL53L9 --image          深度图片
-#   ./FLASH-APOLLO.sh VL53L9 --video          深度视频
-#   ./FLASH-APOLLO.sh VD55G1 --video --h264 --skip-fsbl   只更新应用
-#
-# 传感器放在第一位，省略模式时默认 --image。VL5359 为 VL53L9 的兼容写法。
+#   ./FLASH-APOLLO.sh
+# 固定使用 VD55G1 MIPI CSI-2 输入和 804×704 H.264 视频输出。兼容旧参数 --video --h264。
 # --busid 指 Windows USB 总线号；--port 指编程接口，默认 SWD。
 # 烧录前自动共享和挂载，优先使用已连接的唯一 Linux ST-Link。
 # --no-build 使用已有 ELF，仍会签名和烧录。--no-erase 只跳过显式擦除，仍会写板。
-# --skip-appli 仅处理 FSBL，不能用于 --video。两个 --skip 参数互斥。
 # --fsbl-elf PATH、--appli-elf PATH 指定镜像；--cubeide PATH 指定 headless 启动器。
 # --loader PATH 指定外部加载器。工具配置参见 APOLLO/.env.example，本机配置放 APOLLO/.env。
 # 外部 NOR 地址为 FSBL 0x70000000、Appli 0x70100000。
@@ -29,7 +22,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CAMERA_ROOT="$HERE/APOLLO"
 USB_IDS='^0483:(3748|374b|374d|374e|374f|3752|3753|3754|3755|3757)$'
-source "$HERE/USB-WSL.sh"
+source "$HERE/common/USB-WSL.sh"
 BUSID=""
 ENV_FILE="$CAMERA_ROOT/.env"
 
@@ -44,11 +37,7 @@ HEADLESS=""            # CubeIDE headless build 启动器 (自动探测优先)
 BUILD=1                # 默认先编译 FSBL+Appli
 BUILD_ONLY=0
 BUILD_WS="$CAMERA_ROOT/.build-ws"   # headless build 的临时 workspace (不入库)
-MODE=""
-H264=0
 ERASE=1
-DO_FSBL=1
-DO_APPLI=1
 
 SECTOR_SIZE=0x1000        # 自建加载器声明 65536 个 4KB 扇区 (实测, 不是 64KB)
 FSBL_RESERVED=0x10000     # NOR 头部 64KB 留给 FSBL, Appli 擦除不得触碰
@@ -58,45 +47,24 @@ err() { echo "[ERROR] $*" >&2; exit 1; }
 info() { echo "[build_flash] $*"; }
 step() { echo; echo "==== $* ===="; }
 
-case "${1:-}" in
-  --list-ports) usb_list; exit 0 ;;
-  VL5359|VL53L9) SENSOR=VL53L9 ;;
-  VD55G1) SENSOR=VD55G1 ;;
-  -h|--help) awk 'NR==1{next} /^set -euo pipefail/{exit} {print}' "$0"; exit 0 ;;
-  *) err "请选择传感器：VL5359 或 VD55G1。用法：$0 <VL53L9|VL5359|VD55G1> [--image|--video] [选项]" ;;
-esac
-shift
-
 while [ $# -gt 0 ]; do
   case "$1" in
     --busid) BUSID="${2:?missing BUSID}"; shift 2 ;;
     --cubeide)    HEADLESS="$2"; shift 2 ;;
     --no-build)   BUILD=0; shift ;;
-    --h264) H264=1; shift ;;
-    --image|--video)
-      [ -z "$MODE" ] || [ "$MODE" = "$1" ] || err "--image 与 --video 不能同时使用"
-      MODE="$1"; shift ;;
+    --list-ports) usb_list; exit 0 ;;
+    VD55G1|--h264|--video) shift ;;  # 兼容原命令，固定使用 H.264 视频
     --build-only) BUILD_ONLY=1; shift ;;
     --fsbl-elf)   FSBL_ELF="$2"; shift 2 ;;
     --appli-elf)  APPLI_ELF="$2"; shift 2 ;;
     --port)       PORT="$2"; shift 2 ;;
     --loader)     LOADER="$2"; shift 2 ;;
-    --skip-fsbl)  DO_FSBL=0; shift ;;
-    --skip-appli) DO_APPLI=0; shift ;;
     --no-erase)   ERASE=0; shift ;;
     -h|--help)    awk 'NR==1{next} /^set -euo pipefail/{exit} {print}' "$0"; exit 0 ;;
     *) err "未知参数: $1 (用 --help 查看用法)" ;;
   esac
 done
-if [ -z "$MODE" ]; then MODE=--image; fi
-if [ "$H264" = 1 ] && { [ "$MODE" != --video ] || [ "$SENSOR" != VD55G1 ]; }; then
-  err "--h264 仅可与 VD55G1 --video 一起使用"
-fi
-if [ "$MODE" = --video ] && [ "$DO_APPLI" != 1 ]; then
-  err "--video 需要 Appli"
-fi
 [ "$BUILD" = 1 ] || [ "$BUILD_ONLY" = 0 ] || err "--no-build 与 --build-only 不能同时使用"
-[ "$DO_FSBL" = "1" ] || [ "$DO_APPLI" = "1" ] || err "FSBL / Appli 至少处理一个 (不要同时 --skip-fsbl --skip-appli)"
 
 # ---------- 从 .env 读工具路径 (只作兜底, 已设置的变量优先) ----------
 load_env_file() {
@@ -206,31 +174,14 @@ build_firmware() {
 
   # 3) 组装 import/build 参数: 只分别 import 两个子工程 (根 .project 会被 -importAll 拒收)
   local args=(-data "$BUILD_WS")
-  if [ "$DO_APPLI" = 1 ]; then
-    local -x APOLLO_SENSOR_FLAG="-DAPOLLO_SENSOR=APOLLO_SENSOR_$SENSOR"
-    args+=(-D "${APOLLO_SENSOR_FLAG#-D}")
-    info "Appli 传感器 $SENSOR 模式 $MODE"
-    if [ "$MODE" = --video ]; then
-      APOLLO_SENSOR_FLAG+=" -DAPOLLO_VIDEO=1"
-      args+=(-D APOLLO_VIDEO=1)
-      if [ "$H264" = 1 ]; then
-        APOLLO_SENSOR_FLAG+=" -DAPOLLO_H264=1"
-        args+=(-D APOLLO_H264=1)
-        info "VD55G1 → STM32N6 VENC H.264 804×704"
-      elif [ "$SENSOR" = VD55G1 ]; then
-        info "VD55G1 RAW8 → 130×114 单包视频预览"
-      else
-        info "VL53L9 → 连续深度帧，主机伪彩录像"
-      fi
-    elif [ "$SENSOR" = VD55G1 ]; then
-      info "VD55G1 RAW8 → 804×704 分片传输"
-    fi
-  fi
-  local label=""
-  [ "$DO_APPLI" = "1" ] && { args+=(-import "$CAMERA_ROOT/Appli" -cleanBuild "Apollo_base_Appli/Debug"); label="Appli"; }
-  [ "$DO_FSBL"  = "1" ] && { args+=(-import "$CAMERA_ROOT/FSBL"  -cleanBuild "Apollo_base_FSBL/Debug");  label="${label:+$label+}FSBL"; }
+  local -x APOLLO_SENSOR_FLAG="-DAPOLLO_SENSOR=APOLLO_SENSOR_VD55G1 -DAPOLLO_VIDEO=1 -DAPOLLO_H264=1"
+  args+=(-D APOLLO_SENSOR=APOLLO_SENSOR_VD55G1 -D APOLLO_VIDEO=1 -D APOLLO_H264=1)
+  info "VD55G1 → STM32N6 VENC H.264 804×704"
+  local label="Appli+FSBL"
+  args+=(-import "$CAMERA_ROOT/Appli" -cleanBuild "Apollo_base_Appli/Debug")
+  args+=(-import "$CAMERA_ROOT/FSBL" -cleanBuild "Apollo_base_FSBL/Debug")
 
-  info "编译 ${label:-<无>} (CubeIDE headless)…"
+  info "编译 ${label} (CubeIDE headless)…"
   local base; base="$(basename "$headless")"
   local build_log="$CAMERA_ROOT/.build.log"
   local rc=0
@@ -255,8 +206,8 @@ build_firmware() {
   grep -E 'Build Finished\.' "$build_log" | grep -vE '0 errors, 0 warnings' | sed 's/^/  /' || true
 
   # 4) 校验产物
-  [ "$DO_APPLI" = "0" ] || [ -f "$APPLI_ELF" ] || err "Appli 编译后未生成 ELF: $APPLI_ELF"
-  [ "$DO_FSBL"  = "0" ] || [ -f "$FSBL_ELF"  ] || err "FSBL 编译后未生成 ELF: $FSBL_ELF"
+  [ -f "$APPLI_ELF" ] || err "Appli 编译后未生成 ELF: $APPLI_ELF"
+  [ -f "$FSBL_ELF"  ] || err "FSBL 编译后未生成 ELF: $FSBL_ELF"
 }
 
 # 读 ELF/bin 向量表 (小端): 返回 SP / Reset
@@ -361,19 +312,9 @@ if [ "$BUILD" = "1" ]; then
   HEADLESS="$(resolve_headless)"
   build_firmware "$HEADLESS"
 fi
-if [ "$DO_APPLI" = 1 ]; then
-  LC_ALL=C grep -aFq "ApolloSensor=$SENSOR" "$APPLI_ELF" ||
-    err "Appli ELF 型号不匹配或缺少型号标记，请重新编译 $SENSOR"
-  elf_mode=--image
-  if LC_ALL=C grep -aEq "ApolloVideo=(Y8|L9|H264)" "$APPLI_ELF"; then elf_mode=--video; fi
-  if [ "$H264" = 1 ] && ! LC_ALL=C grep -aFq "ApolloAVC=804x704" "$APPLI_ELF"; then
-    err "Appli ELF 缺少 804×704 标记，请重新编译"
-  fi
-  elf_h264=0
-  if LC_ALL=C grep -aFq "ApolloVideo=H264" "$APPLI_ELF"; then elf_h264=1; fi
-  [ "$H264" = "$elf_h264" ] || err "Appli ELF 与 --h264 选项不匹配，请重新编译"
-  [ "$MODE" = "$elf_mode" ] || err "Appli ELF 模式为 $elf_mode，当前选择 $MODE，请重新编译"
-fi
+for marker in ApolloSensor=VD55G1 ApolloVideo=H264 ApolloAVC=804x704; do
+  LC_ALL=C grep -aFq "$marker" "$APPLI_ELF" || err "Appli ELF 缺少 $marker，请重新编译 VD55G1 视频固件"
+done
 if [ "$BUILD_ONLY" = 1 ]; then
   info "编译完成，未签名未烧录"
   exit 0
@@ -394,8 +335,8 @@ info "port   : $PORT"
 
 # 阶段一: 全部 objcopy + 护栏 + 签名 (任一失败不碰硬件)
 step "签名"
-[ "$DO_APPLI" = "1" ] && prepare appli "$APPLI_ELF" "$APPLI_OFFSET"
-[ "$DO_FSBL"  = "1" ] && prepare fsbl  "$FSBL_ELF"  "$FSBL_OFFSET"
+prepare appli "$APPLI_ELF" "$APPLI_OFFSET"
+prepare fsbl  "$FSBL_ELF"  "$FSBL_OFFSET"
 
 # 阶段二: 先 Appli 后 FSBL
 step "检查 ST-Link"
@@ -403,7 +344,7 @@ usb_prepare "$BUSID" || err "ST-Link 未就绪，请用 --list-ports 核对设�
 info "ST-Link 已就绪"
 
 step "烧录"
-[ "$DO_APPLI" = "1" ] && flash_one appli
-[ "$DO_FSBL"  = "1" ] && flash_one fsbl
+flash_one appli
+flash_one fsbl
 
 info "✅ 全部烧录+校验完成. 断电重上电看启动链: BootROM → FSBL(SRAM2) → Appli(XIP@NOR 0x70100400)"
