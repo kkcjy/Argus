@@ -27,7 +27,7 @@
 SPI_HandleTypeDef hspi5;
 
 /* SPI5 init function */
-void MX_SPI5_Init(void)
+HAL_StatusTypeDef MX_SPI5_Init(void)
 {
 
   /* USER CODE BEGIN SPI5_Init 0 */
@@ -37,6 +37,11 @@ void MX_SPI5_Init(void)
   /* USER CODE BEGIN SPI5_Init 1 */
 
   /* USER CODE END SPI5_Init 1 */
+  RCC_PeriphCLKInitTypeDef clock = {0};
+  clock.PeriphClockSelection = RCC_PERIPHCLK_SPI5;
+  clock.Spi5ClockSelection = RCC_SPI5CLKSOURCE_PCLK2;
+  if (HAL_RCCEx_PeriphCLKConfig(&clock) != HAL_OK)
+    return HAL_ERROR;
   hspi5.Instance = SPI5;
   hspi5.Init.Mode = SPI_MODE_MASTER;
   hspi5.Init.Direction = SPI_DIRECTION_2LINES;
@@ -59,10 +64,7 @@ void MX_SPI5_Init(void)
   hspi5.Init.IOSwap = SPI_IO_SWAP_DISABLE;
   hspi5.Init.ReadyMasterManagement = SPI_RDY_MASTER_MANAGEMENT_INTERNALLY;
   hspi5.Init.ReadyPolarity = SPI_RDY_POLARITY_HIGH;
-  if (HAL_SPI_Init(&hspi5) != HAL_OK)
-  {
-    Error_Handler();
-  }
+  return HAL_SPI_Init(&hspi5);
   /* USER CODE BEGIN SPI5_Init 2 */
 
   /* USER CODE END SPI5_Init 2 */
@@ -73,21 +75,11 @@ void HAL_SPI_MspInit(SPI_HandleTypeDef* spiHandle)
 {
 
   GPIO_InitTypeDef GPIO_InitStruct = {0};
-  RCC_PeriphCLKInitTypeDef PeriphClkInitStruct = {0};
   if(spiHandle->Instance==SPI5)
   {
   /* USER CODE BEGIN SPI5_MspInit 0 */
 
   /* USER CODE END SPI5_MspInit 0 */
-
-  /** Initializes the peripherals clock
-  */
-    PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_SPI5;
-    PeriphClkInitStruct.Spi5ClockSelection = RCC_SPI5CLKSOURCE_PCLK2;
-    if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
-    {
-      Error_Handler();
-    }
 
     /* SPI5 clock enable */
     __HAL_RCC_SPI5_CLK_ENABLE();

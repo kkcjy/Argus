@@ -838,6 +838,8 @@ class PreviewStatus:
             return "等待相机节点", f"C6 网关在线，未收到{target}的近期心跳"
         for addr, (at, stage, code) in self.faults.copy().items():
             if (src is None or addr == src) and now - at < 3 and now - self.cameras.get(addr, -math.inf) < 3:
+                if stage == 11 and 0 < code < len(STAGES) and code != 11:
+                    return STAGES[stage], f"机载节点 {addr} · SPI 静默前为阶段 {code}（{STAGES[code]}）"
                 return STAGES[stage], f"机载节点 {addr} · 阶段 {stage} · 错误码 {code}"
         return "无视频输入", "C6 网关和相机节点均在线，未收到视频包，请检查摄像头输入"
 
@@ -861,7 +863,7 @@ def run_preview(argv):
                                  QPainter, QPen, QPixmap)
         from PyQt5.QtWidgets import (QApplication, QFrame, QMainWindow, QLabel, QWidget,
                                      QVBoxLayout, QHBoxLayout, QPushButton, QScrollArea,
-                                     QShortcut, QComboBox, QGridLayout, QMessageBox)
+                                     QShortcut, QComboBox, QGridLayout)
     except ImportError as exc:
         raise SystemExit(f"实时预览需要 PyQt5：{exc}")
 
@@ -1544,12 +1546,6 @@ def run_preview(argv):
                 return
             if op == fc.TAKEOFF:
                 if flight.target or not self.video_ready(row) or fc.takeoff_block(row):
-                    return
-                answer = QMessageBox.question(self, "确认起飞",
-                    f"{self.selector.currentText()}  ·  {row.stream}\n确认目标、场地和独立接管手段。"
-                    "\n将解锁并起飞至 0.40 m，是否继续？",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-                if answer != QMessageBox.Yes:
                     return
                 latest = flight.latest.get(selection[0])
                 accepted = (latest and latest.identity == row.identity and self.video_ready(latest)

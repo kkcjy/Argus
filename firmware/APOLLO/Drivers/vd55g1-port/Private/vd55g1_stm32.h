@@ -88,6 +88,8 @@ int vd55g1_stm32_pipe_stop(void);
 
 /** @brief 本层最后的错误码，供失败时打印（0 表示无错误） */
 uint32_t vd55g1_stm32_last_error(void);
+/* First failing transfer since init. High word 1=read, 2=write, low word register. */
+uint32_t vd55g1_stm32_bus_fault(uint32_t *hal_error);
 
 /** @brief 查询一帧就绪标志并清除（由 L3 采集循环轮询；见 camera.c） */
 int vd55g1_stm32_take_frame(void);

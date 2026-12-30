@@ -38,7 +38,7 @@ extern SPI_HandleTypeDef hspi5;
 
 /* USER CODE END Private defines */
 
-void MX_SPI5_Init(void);
+HAL_StatusTypeDef MX_SPI5_Init(void);
 
 /* USER CODE BEGIN Prototypes */
 

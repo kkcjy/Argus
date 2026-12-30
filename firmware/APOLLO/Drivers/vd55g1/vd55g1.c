@@ -17,7 +17,6 @@
 
 #include "vd55g1.h"
 
-#include <assert.h>
 #include <stdlib.h>
 
 #include "vd55g1_patch_cut_1.h"
@@ -249,7 +248,9 @@ static void display_error(VD55G1_Ctx_t *ctx)
   int ret;
 
   ret = ctx->read16(ctx, VD55G1_ERROR_CODE, &reg16);
-  assert(ret == 0);
+  /* The original transfer may have failed because the bus is down. */
+  if (ret)
+    return;
   VD55G1_error(ctx, "ERROR_CODE : 0x%04x\n", reg16);
 }
 
@@ -429,10 +430,8 @@ static int VD55G1_ApplyPatch(VD55G1_Ctx_t *ctx)
     return VD55G1_ApplyPatchCommon(ctx, (uint8_t *) patch_array_cut_2, sizeof(patch_array_cut_2),
                                    VD55G1_FWPATCH_REVISION_MAJOR_CUT_2, VD55G1_FWPATCH_REVISION_MINOR_CUT_2);
   default:
-    assert(0);
+    return -1;
   }
-
-  return -1;
 }
 
 static int VD55G1_Gpios(VD55G1_Ctx_t *ctx)

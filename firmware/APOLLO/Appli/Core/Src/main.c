@@ -111,8 +111,12 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_DCMIPP_Init();
+#if !FEATURE_VD55G1 || FEATURE_VL53L9
   MX_I2C2_Init();
-  MX_SPI5_Init();
+#endif
+#if !FEATURE_VD55G1
+  if (MX_SPI5_Init() != HAL_OK) Error_Handler();
+#endif
   SystemIsolation_Config();
   /* USER CODE BEGIN 2 */
 #if FEATURE_VL53L9

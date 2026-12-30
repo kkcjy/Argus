@@ -33,6 +33,7 @@ extern "C" {
 /* USER CODE END Includes */
 
 extern DCMIPP_HandleTypeDef hdcmipp;
+extern volatile uint32_t dcmipp_first_sr1;
 
 /* USER CODE BEGIN Private defines */
 

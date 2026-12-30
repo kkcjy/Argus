@@ -22,6 +22,7 @@
 #include "stm32n6xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "dcmipp.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -224,6 +225,9 @@ void CSI_IRQHandler(void)
 {
   /* USER CODE BEGIN CSI_IRQn 0 */
 
+  /* HAL clears line error flags before issuing the callback. */
+  if (!dcmipp_first_sr1)
+    dcmipp_first_sr1 = CSI->SR1 & CSI->IER1;
   /* USER CODE END CSI_IRQn 0 */
   HAL_DCMIPP_CSI_IRQHandler(&hdcmipp);
   /* USER CODE BEGIN CSI_IRQn 1 */

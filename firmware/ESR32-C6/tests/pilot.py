@@ -196,7 +196,10 @@ def run(tmp):
         from PyQt5.QtWidgets import QApplication
         QApplication.instance().exit(1)
     QMainWindow.show = show
-    QMessageBox.question = lambda *args: QMessageBox.Yes
+    def unexpected_question(*args):
+        raise AssertionError("Takeoff must not open a confirmation dialog")
+
+    QMessageBox.question = unexpected_question
     radio = threading.Thread(target=emulate, daemon=True)
     radio.start()
     try:

@@ -118,14 +118,6 @@ void HAL_I2C_MspInit(I2C_HandleTypeDef* i2cHandle)
   else if (i2cHandle->Instance == I2C1)
   {
     HAL_RIF_RISC_SetSlaveSecureAttributes(RIF_RISC_PERIPH_INDEX_I2C1, RIF_ATTRIBUTE_SEC | RIF_ATTRIBUTE_PRIV);
-    /* I2C1 时钟源与 I2C2 相同：PCLK1 100 MHz，Timing 沿用 0x10C0ECFF。 */
-    PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_I2C1;
-    PeriphClkInitStruct.I2c1ClockSelection = RCC_I2C1CLKSOURCE_PCLK1;
-    if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
-    {
-      Error_Handler();
-    }
-
     /* 同一块 Apollo-Demo 板：PC1=I2C1_SCL，PE5=I2C1_SDA。 */
     __HAL_RCC_GPIOC_CLK_ENABLE();
     __HAL_RCC_GPIOE_CLK_ENABLE();
@@ -182,6 +174,11 @@ void HAL_I2C_MspDeInit(I2C_HandleTypeDef* i2cHandle)
 #if FEATURE_VD55G1
 HAL_StatusTypeDef MX_I2C1_Init(void)
 {
+  RCC_PeriphCLKInitTypeDef clock = {0};
+  clock.PeriphClockSelection = RCC_PERIPHCLK_I2C1;
+  clock.I2c1ClockSelection = RCC_I2C1CLKSOURCE_PCLK1;
+  if (HAL_RCCEx_PeriphCLKConfig(&clock) != HAL_OK)
+    return HAL_ERROR;
   hi2c1.Instance = I2C1;
   hi2c1.Init.Timing = 0x10C0ECFF;
   hi2c1.Init.OwnAddress1 = 0;

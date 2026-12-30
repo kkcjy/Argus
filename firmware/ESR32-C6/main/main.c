@@ -148,9 +148,19 @@ static void log_apollo_fault(const uint8_t *raw) {
     uint32_t errors, sr0;
     memcpy(&errors, raw + 22, sizeof errors);
     memcpy(&sr0, raw + 26, sizeof sr0);
-    char line[96];
+    char line[256];
     snprintf(line, sizeof line, "Apollo stage=%u code=%d DCMIPP=%08x CSI_SR0=%08x\n",
              spi_fault, (int)spi_code, (unsigned)errors, (unsigned)sr0);
+    if (!memcmp(raw + 30, "G1D1", 4)) {
+        uint32_t d[10];
+        memcpy(d, raw + 34, sizeof d);
+        snprintf(line, sizeof line,
+                 "Apollo stage=%u code=%d DCMIPP=%08x CSI_SR0=%08x SR1=%08x IER0=%08x IER1=%08x "
+                 "i2c=%08x hal=%08x retry=%08x cleanup=%02x frames=%u tx=%u failed=%u\n",
+                 spi_fault, (int)spi_code, (unsigned)errors, (unsigned)sr0,
+                 (unsigned)d[0], (unsigned)d[1], (unsigned)d[2], (unsigned)d[3], (unsigned)d[4],
+                 (unsigned)d[5], (unsigned)d[6], (unsigned)d[7], (unsigned)d[8], (unsigned)d[9]);
+    }
     usb_serial_jtag_write_bytes(line, strlen(line), 0);
 }
 
@@ -225,7 +235,7 @@ static void report(bool gateway) {
         if (stage) {
             n = snprintf(msg, sizeof msg, "DIAG %02x%02x%02x%02x%02x%02x %u %d",
                          mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], stage,
-                         stage <= 10 ? (int)spi_code : stage == 12 ? (int)spi_flags : 0);
+                         stage <= 10 ? (int)spi_code : stage == 12 ? (int)spi_flags : (int)spi_fault);
             sendto(video_fd, msg, n, MSG_DONTWAIT, (struct sockaddr *)&video_dest, sizeof video_dest);
         }
     }
@@ -369,6 +379,9 @@ static void capture(bool live) {
         trans[i].length = 14924 * 8;
         ESP_ERROR_CHECK(spi_slave_queue_trans(SPI2_HOST, &trans[i], portMAX_DELAY));
     }
+    // Swap ownership before CRC, packetization or network I/O. On low
+    // memory keep the original three descriptors and requeue after use.
+    uint8_t *spare = live ? heap_caps_malloc(14924, MALLOC_CAP_DMA) : NULL;
     for (;;) {
         spi_slave_transaction_t *t;
         if (live)
@@ -378,9 +391,15 @@ static void capture(bool live) {
             continue;
         ESP_ERROR_CHECK(err);
         uint8_t *raw = t->rx_buffer;
+        unsigned bits = t->trans_len;
+        if (spare) {
+            t->rx_buffer = spare;
+            ESP_ERROR_CHECK(spi_slave_queue_trans(SPI2_HOST, t, portMAX_DELAY));
+            spare = raw;
+        }
         spi_at = esp_timer_get_time();
         spi_fault = 0;
-        spi_flags = video_check_spi(raw, t->trans_len, wire_crc, &sample);
+        spi_flags = video_check_spi(raw, bits, wire_crc, &sample);
         if (spi_flags) {
             spi_fault = 12;
             drops++;
@@ -401,7 +420,8 @@ static void capture(bool live) {
                    (uplink_admit(&uplink, raw) && !video_feed(&state, raw, send_video))) {
             drops++;
         }
-        ESP_ERROR_CHECK(spi_slave_queue_trans(SPI2_HOST, t, portMAX_DELAY));
+        if (!spare)
+            ESP_ERROR_CHECK(spi_slave_queue_trans(SPI2_HOST, t, portMAX_DELAY));
     }
 }
 

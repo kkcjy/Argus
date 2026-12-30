@@ -60,6 +60,22 @@ static vd55g1_stm32_timing_t s_timing;
 static volatile uint32_t s_frame_event;
 static uint32_t s_last_error;
 static int s_initialized;
+static uint32_t first_transfer, first_hal_error;
+
+static void record_transfer_error(uint32_t op, uint16_t addr)
+{
+    s_last_error = op;
+    if (!first_transfer) {
+        first_transfer = (op << 16) | addr;
+        first_hal_error = HAL_I2C_GetError(VD55G1_BOARD_BUS_HANDLE);
+    }
+}
+
+uint32_t vd55g1_stm32_bus_fault(uint32_t *hal_error)
+{
+    *hal_error = first_hal_error;
+    return first_transfer;
+}
 
 /* I2C Mem 读写：16-bit 子地址，长度小端拼装与 CMW 版一致（vd55g1 寄存器按
  * little-endian 排列；model id 0x53354731 按 4 字节小端读回）。 */
@@ -68,7 +84,7 @@ static int i2c_read(uint16_t addr, uint8_t *buf, uint16_t len)
     if (HAL_I2C_Mem_Read(VD55G1_BOARD_BUS_HANDLE, VD55G1_BOARD_BUS_ADDR, addr,
                          I2C_MEMADD_SIZE_16BIT, buf, len,
                          VD55G1_BOARD_XFER_TIMEOUT) != HAL_OK) {
-        s_last_error = 1;
+        record_transfer_error(1, addr);
         return -1;
     }
     return 0;
@@ -79,7 +95,7 @@ static int i2c_write(uint16_t addr, const uint8_t *buf, uint16_t len)
     if (HAL_I2C_Mem_Write(VD55G1_BOARD_BUS_HANDLE, VD55G1_BOARD_BUS_ADDR, addr,
                           I2C_MEMADD_SIZE_16BIT, (uint8_t *)buf, len,
                           VD55G1_BOARD_XFER_TIMEOUT) != HAL_OK) {
-        s_last_error = 2;
+        record_transfer_error(2, addr);
         return -1;
     }
     return 0;
@@ -232,7 +248,8 @@ int vd55g1_stm32_init(uint32_t xin_hz, vd55g1_stm32_res_t res, int fps,
 
     if (s_initialized) return 0;
 
-    //挂接bsp函数
+    first_transfer = first_hal_error = s_last_error = 0;
+    memset(&s_ctx, 0, sizeof s_ctx);
     attach_callbacks();
     memset(&s_config, 0, sizeof(s_config));
     s_config.ext_clock_freq_in_hz = (xin_hz != 0) ? (int)xin_hz : (int)VD55G1_BOARD_XIN_HZ;
@@ -311,8 +328,14 @@ int vd55g1_stm32_stop(void)
 int vd55g1_stm32_deinit(void)
 {
     if (!s_initialized) return 0;
+    int rc = VD55G1_DeInit(&s_ctx);
+    if (rc) {
+        /* A failed STOP leaves the driver in STREAMING. Force shutdown
+         * before relinquishing ownership. Init will pulse reset again. */
+        cb_shutdown(&s_ctx, 0);
+    }
     s_initialized = 0;
-    return VD55G1_DeInit(&s_ctx);
+    return rc;
 }
 
 int vd55g1_stm32_set_flip(vd55g1_stm32_flip_t flip)
@@ -398,7 +421,15 @@ int vd55g1_stm32_pipe_start(uint8_t *framebuf, uint32_t pitch,
         return -1;
     }
 
+    /* The previous snapshot has completed or STOP has acknowledged.
+     * Drain late flags before HAL enables frame IRQs for this buffer. */
+    const uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    __HAL_DCMIPP_CLEAR_FLAG(VD55G1_BOARD_DCMIPP_HANDLE,
+                            DCMIPP_FLAG_PIPE1_FRAME | DCMIPP_FLAG_PIPE1_VSYNC);
+    __DSB();
     s_frame_event = 0;
+    __set_PRIMASK(mask);
     board_csi_capture_arm(BOARD_SENSOR_CAM0);
     if (HAL_DCMIPP_CSI_PIPE_Start(VD55G1_BOARD_DCMIPP_HANDLE,
                                   VD55G1_BOARD_CSI_PIPE, VD55G1_BOARD_CSI_VC,

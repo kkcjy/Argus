@@ -25,6 +25,7 @@
 /* USER CODE END 0 */
 
 DCMIPP_HandleTypeDef hdcmipp;
+volatile uint32_t dcmipp_first_sr1;
 
 /* DCMIPP init function */
 static HAL_StatusTypeDef configure_dcmipp(void)
@@ -41,6 +42,19 @@ static HAL_StatusTypeDef configure_dcmipp(void)
   /* USER CODE BEGIN DCMIPP_Init 1 */
 
   /* USER CODE END DCMIPP_Init 1 */
+  /* MSP has no return value. Fail before touching unclocked registers. */
+  RCC_PeriphCLKInitTypeDef PeriphClkInitStruct = {0};
+  PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_DCMIPP|RCC_PERIPHCLK_CSI;
+  PeriphClkInitStruct.DcmippClockSelection = RCC_DCMIPPCLKSOURCE_IC17;
+  PeriphClkInitStruct.ICSelection[RCC_IC17].ClockSelection = RCC_ICCLKSOURCE_PLL4;
+  PeriphClkInitStruct.ICSelection[RCC_IC17].ClockDivider = 5;
+  PeriphClkInitStruct.ICSelection[RCC_IC18].ClockSelection = RCC_ICCLKSOURCE_PLL4;
+  /* CSI cfgclk 20MHz（RM0486 IC18 上限 20MHz）；PFCR.CCFR 用 ST HAL/Apollo_base 的 0x28 */
+  PeriphClkInitStruct.ICSelection[RCC_IC18].ClockDivider = 80;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
+  {
+    return HAL_ERROR;
+  }
   hdcmipp.Instance = DCMIPP;
   if (HAL_DCMIPP_Init(&hdcmipp) != HAL_OK)
   {
@@ -81,7 +95,7 @@ void MX_DCMIPP_Init(void)
 {
   /* Preserve boot order. Leave the peripheral in RESET on failure so
      the camera task can retry after the sensor and clocks settle. */
-  if (configure_dcmipp() != HAL_OK)
+  if (configure_dcmipp() != HAL_OK && hdcmipp.State != HAL_DCMIPP_STATE_RESET)
   {
     HAL_DCMIPP_DeInit(&hdcmipp);
   }
@@ -90,7 +104,6 @@ void MX_DCMIPP_Init(void)
 void HAL_DCMIPP_MspInit(DCMIPP_HandleTypeDef* dcmippHandle)
 {
 
-  RCC_PeriphCLKInitTypeDef PeriphClkInitStruct = {0};
   if(dcmippHandle->Instance==DCMIPP)
   {
   /* USER CODE BEGIN DCMIPP_MspInit 0 */
@@ -99,18 +112,6 @@ void HAL_DCMIPP_MspInit(DCMIPP_HandleTypeDef* dcmippHandle)
 
   /** Initializes the peripherals clock
   */
-    PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_DCMIPP|RCC_PERIPHCLK_CSI;
-    PeriphClkInitStruct.DcmippClockSelection = RCC_DCMIPPCLKSOURCE_IC17;
-    PeriphClkInitStruct.ICSelection[RCC_IC17].ClockSelection = RCC_ICCLKSOURCE_PLL4;
-    PeriphClkInitStruct.ICSelection[RCC_IC17].ClockDivider = 5;
-    PeriphClkInitStruct.ICSelection[RCC_IC18].ClockSelection = RCC_ICCLKSOURCE_PLL4;
-    /* CSI cfgclk 20MHz（RM0486 IC18 上限 20MHz）；PFCR.CCFR 用 ST HAL/Apollo_base 的 0x28 */
-    PeriphClkInitStruct.ICSelection[RCC_IC18].ClockDivider = 80;
-    if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
-    {
-      Error_Handler();
-    }
-
     /* DCMIPP clock enable */
     __HAL_RCC_DCMIPP_CLK_ENABLE();
     __HAL_RCC_DCMIPP_CLK_SLEEP_DISABLE();
@@ -122,6 +123,7 @@ void HAL_DCMIPP_MspInit(DCMIPP_HandleTypeDef* dcmippHandle)
     __HAL_RCC_CSI_RELEASE_RESET();
 
     /* DCMIPP interrupt Init */
+    dcmipp_first_sr1 = 0;
     HAL_NVIC_SetPriority(DCMIPP_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(DCMIPP_IRQn);
     HAL_NVIC_SetPriority(CSI_IRQn, 0, 0);
@@ -140,14 +142,17 @@ void HAL_DCMIPP_MspDeInit(DCMIPP_HandleTypeDef* dcmippHandle)
   /* USER CODE BEGIN DCMIPP_MspDeInit 0 */
 
   /* USER CODE END DCMIPP_MspDeInit 0 */
-    /* Peripheral clock disable */
-    __HAL_RCC_CSI_CLK_DISABLE();
-    __HAL_RCC_CSI_FORCE_RESET();
-    __HAL_RCC_CSI_RELEASE_RESET();
-
-    /* DCMIPP interrupt Deinit */
     HAL_NVIC_DisableIRQ(DCMIPP_IRQn);
     HAL_NVIC_DisableIRQ(CSI_IRQn);
+    __HAL_RCC_DCMIPP_FORCE_RESET();
+    __HAL_RCC_CSI_FORCE_RESET();
+    __DSB();
+    __HAL_RCC_CSI_RELEASE_RESET();
+    __HAL_RCC_DCMIPP_RELEASE_RESET();
+    __DSB();
+    HAL_NVIC_ClearPendingIRQ(DCMIPP_IRQn);
+    HAL_NVIC_ClearPendingIRQ(CSI_IRQn);
+    __HAL_RCC_CSI_CLK_DISABLE();
   /* USER CODE BEGIN DCMIPP_MspDeInit 1 */
 
   /* USER CODE END DCMIPP_MspDeInit 1 */
@@ -182,6 +187,7 @@ HAL_StatusTypeDef DCMIPP_ReinitCSI(void)
   __HAL_RCC_CSI_RELEASE_RESET();
   __DSB();
   HAL_NVIC_ClearPendingIRQ(CSI_IRQn);
+  dcmipp_first_sr1 = 0;
   hdcmipp.ErrorCode = HAL_DCMIPP_ERROR_NONE;
   if (hdcmipp.State == HAL_DCMIPP_STATE_ERROR)
   {

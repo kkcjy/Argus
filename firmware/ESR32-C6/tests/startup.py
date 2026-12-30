@@ -43,6 +43,8 @@ def run():
     status.diagnostic(b"DIAG 020304050608 11 0")
     status.diagnostic(b"DIAG 020304050608 99 0")
     assert status.message(now, None, 0)[0] == "未收到 SPI 数据"
+    status.diagnostic(b"DIAG 020304050608 11 5")
+    assert "阶段 5" in status.message(now, None, 0)[1]
     status.diagnostic(b"DIAG 020304050608 5 -1")
     assert "CSI" in status.message(now, "020304050608", 0)[0]
     status.on_port("other")

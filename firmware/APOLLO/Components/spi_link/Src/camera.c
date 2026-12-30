@@ -5,9 +5,11 @@
 #include "board_bus.h"
 #include "cmsis_os2.h"
 #include "dcmipp.h"
+#include "camera_retry.h"
 #include "dpt_codec.h"
 #include "frame_stream.h"
 #include "i2c.h"
+#include "spi.h"
 #include "vd55g1_stm32.h"
 #include <string.h>
 
@@ -50,6 +52,19 @@ static spi_link_t link;
 static frame_stream_t stream;
 static frame_meta_t meta = { .format = Y8_TILE_FORMAT };
 
+/* SPI5 belongs to this task. Keep the existing link mutex and statistics
+ * across peripheral resets. Do not send until clock and SCK checks pass. */
+static int reset_spi(void)
+{
+    if (hspi5.Instance == SPI5 && hspi5.State != HAL_SPI_STATE_RESET &&
+        HAL_SPI_DeInit(&hspi5) != HAL_OK) return -1;
+    __HAL_RCC_SPI5_FORCE_RESET();
+    __DSB();
+    __HAL_RCC_SPI5_RELEASE_RESET();
+    if (MX_SPI5_Init() != HAL_OK) return -2;
+    return board_spi_init(&bus);
+}
+
 static int camera_board_init(void)
 {
     __HAL_RCC_GPIOC_CLK_ENABLE();
@@ -72,19 +87,71 @@ static int camera_board_init(void)
     return MX_I2C1_Init() == HAL_OK ? 0 : -2;
 }
 
+/* Owned by camera_task. Keep the original fault across a bounded retry.
+ * Bits 31/30 indicate a retry and a first-frame timeout respectively. */
+static uint32_t retry_cause;
+static unsigned cleanup_failed;
+static int stream_requested;
+
+static void shutdown_capture(void)
+{
+    if (!(cleanup_failed & 1U) &&
+        hdcmipp.PipeState[DCMIPP_PIPE1] != HAL_DCMIPP_PIPE_STATE_RESET &&
+        vd55g1_stm32_pipe_stop()) cleanup_failed |= 1U;
+    if (stream_requested && vd55g1_stm32_stop()) cleanup_failed |= 2U;
+    stream_requested = 0;
+    if (vd55g1_stm32_deinit()) cleanup_failed |= 4U;
+    if (hdcmipp.State != HAL_DCMIPP_STATE_RESET &&
+        HAL_DCMIPP_DeInit(&hdcmipp) != HAL_OK) cleanup_failed |= 8U;
+    HAL_GPIO_WritePin(board_reset_port(cam0), board_reset_pin(cam0), GPIO_PIN_RESET);
+}
+
 static void report_error(uint8_t stage, int32_t code)
 {
     memset(payload, 0, sizeof(payload));
     payload[0] = 0xff;
     payload[1] = stage;
     memcpy(payload + 4, &code, sizeof(code));
+    uint32_t diag[10] = {0};
+    const uint32_t mask = __get_PRIMASK();
+    __disable_irq();
     uint32_t errors = hdcmipp.ErrorCode;
+    uint32_t sr0 = 0;
+    if (__HAL_RCC_CSI_IS_CLK_ENABLED()) {
+        sr0 = CSI->SR0;
+        diag[0] = dcmipp_first_sr1 ? dcmipp_first_sr1 : CSI->SR1;
+        diag[1] = CSI->IER0;
+        diag[2] = CSI->IER1;
+    }
+    __set_PRIMASK(mask);
     memcpy(payload + 8, &errors, sizeof(errors));
-    uint32_t csi = CSI->SR0;
-    memcpy(payload + 12, &csi, sizeof(csi));
+    memcpy(payload + 12, &sr0, sizeof(sr0));
     meta.timestamp_ms = HAL_GetTick();
-    (void)frame_stream_send(&stream, payload, sizeof(payload), &meta);
-    osDelay(osKernelGetTickFreq());
+
+    /* Stop DMA before touching the image again. A failed stop must not
+     * leave the next init dependent on the state of a previous stream. */
+    if ((stage >= 2 && stage <= 6) || stage == 8 || stage == 10) {
+        shutdown_capture();
+        if (stage != 8) diag[3] = vd55g1_stm32_bus_fault(&diag[4]);
+    }
+    diag[5] = retry_cause;
+    diag[6] = cleanup_failed;
+    diag[7] = meta.sequence;
+    diag[8] = link.stats.sent;
+    diag[9] = link.stats.failed;
+    memcpy(payload + 16, "G1D1", 4);
+    memcpy(payload + 20, diag, sizeof diag);
+    /* Allow the slave to requeue after a failed video transaction. */
+    if (stage == 6) {
+        while (reset_spi()) osDelay(osKernelGetTickFreq());
+        osDelay((CAMERA_TILE_PERIOD_MS * osKernelGetTickFreq() + 999U) / 1000U);
+    }
+    if (frame_stream_send(&stream, payload, sizeof(payload), &meta)) {
+        while (reset_spi()) osDelay(osKernelGetTickFreq());
+        osDelay((CAMERA_TILE_PERIOD_MS * osKernelGetTickFreq() + 999U) / 1000U);
+        (void)frame_stream_send(&stream, payload, sizeof(payload), &meta);
+    }
+    osDelay(osKernelGetTickFreq() / 4U + 1U);
 }
 
 #if APOLLO_VIDEO
@@ -168,11 +235,12 @@ static int send_image(void)
 void camera_task(void *argument)
 {
     (void)argument;
-    if (spi_link_init(&link, &bus) || spi_link_start(&link) ||
-        frame_stream_init(&stream, &link, &g_dpt_codec, NULL, wire, sizeof(wire), sizeof(payload))) {
-        Error_Handler();
-    }
-    while (camera_board_init()) report_error(1, -1);
+    while (reset_spi() || spi_link_init(&link, &bus)) osDelay(osKernelGetTickFreq());
+    while (spi_link_start(&link)) osDelay(osKernelGetTickFreq());
+    if (frame_stream_init(&stream, &link, &g_dpt_codec, NULL, wire, sizeof(wire), sizeof(payload)))
+        Error_Handler(); /* Static buffer size or codec configuration error. */
+    int board_rc;
+    while ((board_rc = camera_board_init()) != 0) report_error(1, board_rc);
 #if APOLLO_H264
     int restart_encoder = 1;
 #endif
@@ -187,13 +255,16 @@ void camera_task(void *argument)
 #endif
         /* VD55G1_Init already pulses reset. After three attempts without
          * a full frame, also reset the control bus and reselect the CSI mux. */
-        if (failed_starts >= 3) {
+        retry_cause = 0;
+        if (failed_starts >= 3 || cleanup_failed) {
             HAL_GPIO_WritePin(board_reset_port(cam0), board_reset_pin(cam0), GPIO_PIN_RESET);
-            HAL_I2C_DeInit(board_bus_i2c_port(cam0));
+            cleanup_failed = HAL_I2C_DeInit(board_bus_i2c_port(cam0)) == HAL_OK ? 0U : 16U;
             __HAL_RCC_I2C1_FORCE_RESET();
             __HAL_RCC_I2C1_RELEASE_RESET();
             osDelay((board_reset_pulse_ms(cam0) * osKernelGetTickFreq() + 999U) / 1000U);
-            if (camera_board_init()) { report_error(1, -1); continue; }
+            board_rc = camera_board_init();
+            if (board_rc) { report_error(1, board_rc); continue; }
+            cleanup_failed = 0;
             failed_starts = 0;
         }
         ++failed_starts;
@@ -220,22 +291,19 @@ void camera_task(void *argument)
         rc = DCMIPP_ReinitCSI();
         if (rc != HAL_OK) {
             report_error(8, rc);
-            (void)vd55g1_stm32_deinit();
-            HAL_DCMIPP_DeInit(&hdcmipp);
             continue;
         }
         vd55g1_stm32_set_resume_enabled(1);
         vd55g1_stm32_set_stop_poll_ms(2);
         int started = 0;
-        int first_snapshot = 1;
-        int retry_snapshot = 0;
+        enum snapshot_phase phase = SNAP_FIRST;
 #if APOLLO_VIDEO
         uint32_t last_send = 0;
         int have_sent = 0;
 #endif
         for (;;) {
 #if APOLLO_VIDEO
-            if (!started || retry_snapshot)
+            if (phase != SNAP_RUNNING)
 #endif
             {
                 SCB_CleanInvalidateDCache_by_Addr((uint32_t *)image, sizeof(image));
@@ -243,6 +311,7 @@ void camera_task(void *argument)
                 if (rc) { report_error(3, rc); break; }
             }
             if (!started) {
+                stream_requested = 1;
                 rc = vd55g1_stm32_start();
                 if (rc) { report_error(4, rc); break; }
                 started = 1;
@@ -255,26 +324,42 @@ void camera_task(void *argument)
             const uint32_t packet_errors = DCMIPP_CSI_FLAG_SYNCERR | DCMIPP_CSI_FLAG_WDERR |
                 DCMIPP_CSI_FLAG_SPKTERR | DCMIPP_CSI_FLAG_IDERR |
                 DCMIPP_CSI_FLAG_ECCERR | DCMIPP_CSI_FLAG_CRCERR;
-            /* Discard an isolated start-of-stream line fault once. Keep the
-             * sensor streaming and require a clean, newly armed snapshot. */
-            const uint32_t primask = __get_PRIMASK();
+            /* A timed-out snapshot may still own the DMA buffer. Only
+             * retry once, after stopping the pipe and VC successfully. */
+            const uint32_t mask = __get_PRIMASK();
             __disable_irq();
             const uint32_t errors = hdcmipp.ErrorCode & ~HAL_DCMIPP_CSI_ERROR_CECC;
             const uint32_t packets = CSI->SR0 & packet_errors;
-            if (first_snapshot && !rc && !packets && errors == HAL_DCMIPP_CSI_ERROR_DPHY_CTRL) {
-                first_snapshot = 0;
-                retry_snapshot = 1;
+            __set_PRIMASK(mask);
+            if (camera_can_retry(phase, rc, errors, packets)) {
+                retry_cause = 0x80000000U | (rc ? 0x40000000U : 0U) | errors;
+                if (rc && vd55g1_stm32_pipe_stop()) {
+                    cleanup_failed |= 1U;
+                    report_error(5, rc);
+                    break;
+                }
+                const uint32_t primask = __get_PRIMASK();
+                __disable_irq();
+                if ((hdcmipp.ErrorCode & ~(HAL_DCMIPP_CSI_ERROR_DPHY_CTRL |
+                                            HAL_DCMIPP_CSI_ERROR_CECC)) || (CSI->SR0 & packet_errors)) {
+                    __set_PRIMASK(primask);
+                    report_error(5, rc);
+                    break;
+                }
                 hdcmipp.ErrorCode &= ~HAL_DCMIPP_CSI_ERROR_DPHY_CTRL;
+                dcmipp_first_sr1 = 0;
+                __HAL_DCMIPP_CSI_CLEAR_DPHY_FLAG(CSI, DCMIPP_CSI_FLAG_ECTRLDL0);
+                __HAL_DCMIPP_CSI_DPHY_ENABLE_IT(CSI, DCMIPP_CSI_IT_ECTRLDL0);
                 __set_PRIMASK(primask);
+                phase = SNAP_RETRY;
                 continue;
             }
-            __set_PRIMASK(primask);
             if (rc || errors || packets) {
-                report_error(5, retry_snapshot && !rc ? -2 : rc);
+                report_error(5, phase == SNAP_RETRY && !rc ? -2 : rc);
                 break;
             }
-            first_snapshot = 0;
-            retry_snapshot = 0;
+            phase = SNAP_RUNNING;
+            retry_cause = 0;
             meta.timestamp_ms = HAL_GetTick();
             ++meta.sequence;
             SCB_InvalidateDCache_by_Addr((uint32_t *)image, sizeof(image));
@@ -311,10 +396,6 @@ void camera_task(void *argument)
             if (arm_rc) { report_error(3, arm_rc); break; }
 #endif
         }
-        (void)vd55g1_stm32_pipe_stop();
-        (void)vd55g1_stm32_stop();
-        (void)vd55g1_stm32_deinit();
-        HAL_DCMIPP_DeInit(&hdcmipp);
     }
 }
 #endif
