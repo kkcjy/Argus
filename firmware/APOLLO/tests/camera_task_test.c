@@ -46,7 +46,8 @@ enum fault {
     STOP_FAIL,
     TIMEOUT_TWICE,
     SYNC_LOSS,
-    SPI_TX
+    SPI_TX,
+    RUN_CTRL, RUN_REPEAT, RUN_PACKET, BOARD_RETRY
 };
 static enum fault mode;
 static int spi, arms, stops, boards, starts, errors, tick, sent;
@@ -84,8 +85,8 @@ typedef struct {
 #define RCC_HSE_ON 1
 #define HAL_RCC_OscConfig(...) 0
 #define HAL_RCC_MCOConfig(...)
-#define MX_I2C1_Init() (++boards == 1 && mode == I2C_INIT)
-#define vd55g1_stm32_pipe_stop() (++stops == 1 && mode == STOP_FAIL)
+#define MX_I2C1_Init() (++boards == 1 ? mode == I2C_INIT : boards == 2 && mode == BOARD_RETRY)
+#define vd55g1_stm32_pipe_stop() (++stops == 1 && (mode == STOP_FAIL || mode == BOARD_RETRY))
 #define vd55g1_stm32_stop() 0
 #define vd55g1_stm32_deinit() 0
 #define HAL_DCMIPP_DeInit(...) (memset(&hdcmipp, 0, sizeof hdcmipp), 0)
@@ -122,7 +123,17 @@ static unsigned masked;
 #define vd55g1_stm32_set_stop_poll_ms(...)
 #define SCB_CleanInvalidateDCache_by_Addr(...)
 #define SCB_InvalidateDCache_by_Addr(...)
-#define vd55g1_stm32_pipe_start(...) (hdcmipp.PipeState[1] = 1, ++arms, 0)
+static int arm_snapshot(void) {
+    hdcmipp.PipeState[1] = 1;
+    ++arms;
+    if (mode >= RUN_CTRL && mode <= BOARD_RETRY && starts == 1 &&
+        (arms == 2 || (arms == 3 && mode == RUN_REPEAT))) {
+        hdcmipp.ErrorCode = 0x8000;
+        if (mode == RUN_PACKET || mode == BOARD_RETRY) csi.SR0 = 32;
+    }
+    return 0;
+}
+#define vd55g1_stm32_pipe_start(...) arm_snapshot()
 static int start(void) {
     starts++;
     if (starts == 1 && mode >= TIMEOUT_ONCE && mode <= 8)
@@ -146,6 +157,27 @@ static int start(void) {
 // End the test after a top/bottom pair. Diagnostics must precede recovery.
 static int send_packet(uint8_t *p, frame_meta_t *m) {
     assert(!masked);
+    if (mode >= RUN_CTRL) {
+        if (m->format == 5) {
+            assert(sent == 2 && mode != RUN_CTRL);
+            assert(p[1] == (errors ? 1 : 5));
+            if (mode == RUN_REPEAT) assert(arms == 3 && (p[43] & 0x80));
+            if (mode == RUN_PACKET) assert(arms == 2 && p[12] == 32);
+            csi.SR0 = 0;
+            ++errors;
+            return 0;
+        }
+        assert(!memcmp(p + 14896, sent % 2 ? "AV4B" : "AV4T", 4));
+        assert(m->sequence == 1 + sent / 2);
+        if (++sent == 4) {
+            assert(starts == (mode == RUN_CTRL ? 1 : 2));
+            if (mode == RUN_CTRL) assert(arms == 4 && !stops && !errors);
+            if (mode == BOARD_RETRY) assert(boards == 3 && errors == 2);
+            printf("case %d passed\n", mode);
+            exit(0);
+        }
+        return 0;
+    }
     if (m->format == 5) {
         int stage[] = {0, 0, 1, 8, 2, 0, 5, 5, 5, 6};
         assert(errors == 0 && p[1] == stage[mode] && !memcmp(p + 16, "G1D1", 4));
@@ -179,7 +211,7 @@ static int send_packet(uint8_t *p, frame_meta_t *m) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     mode = atoi(argv[1]);
-    assert(mode <= SPI_TX);
+    assert(mode <= BOARD_RETRY);
     camera_task(NULL);
     return 1;
 }

@@ -88,7 +88,7 @@ static int camera_board_init(void)
 }
 
 /* Owned by camera_task. Keep the original fault across a bounded retry.
- * Bits 31/30 indicate a retry and a first-frame timeout respectively. */
+ * Bits 31/30 indicate a retry and a snapshot timeout respectively. */
 static uint32_t retry_cause;
 static unsigned cleanup_failed;
 static int stream_requested;
@@ -263,7 +263,13 @@ void camera_task(void *argument)
             __HAL_RCC_I2C1_RELEASE_RESET();
             osDelay((board_reset_pulse_ms(cam0) * osKernelGetTickFreq() + 999U) / 1000U);
             board_rc = camera_board_init();
-            if (board_rc) { report_error(1, board_rc); continue; }
+            if (board_rc) {
+                /* DeInit may have cleared cleanup_failed. Keep board init
+                 * mandatory until the bus is usable again. */
+                failed_starts = 3;
+                report_error(1, board_rc);
+                continue;
+            }
             cleanup_failed = 0;
             failed_starts = 0;
         }

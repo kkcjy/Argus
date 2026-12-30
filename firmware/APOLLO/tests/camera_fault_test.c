@@ -49,5 +49,9 @@ int main(void)
     assert(!camera_can_retry(SNAP_FIRST, -1, 0x8000, 1));
     assert(!camera_can_retry(SNAP_RETRY, -1, 0x8000, 0));
     assert(!camera_can_retry(SNAP_RUNNING, -1, 0, 0));
+    assert(camera_can_retry(SNAP_RUNNING, 0, 0x8000, 0));
+    assert(!camera_can_retry(SNAP_RUNNING, -1, 0x8000, 0));
+    assert(!camera_can_retry(SNAP_RUNNING, 0, 0x48000, 0));
+    assert(!camera_can_retry(SNAP_RUNNING, 0, 0x8000, 1));
     return 0;
 }

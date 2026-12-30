@@ -13,6 +13,6 @@ for header in board_sensor board_csi board_bus cmsis_os2 dcmipp dpt_codec \
 done
 cc -std=gnu11 -I "$tmp" -I Components/spi_link/Inc -I Components/spi_link/Src \
     tests/camera_task_test.c -o "$tmp/task"
-for scenario in {0..9}; do
+for scenario in {0..13}; do
     timeout 3 "$tmp/task" "$scenario"
 done
